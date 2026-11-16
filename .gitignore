@@ -1,0 +1,9 @@
+# NOTE: patterns are relative to THIS directory (chess/).
+# Write `engines/stockfish-19`, not `chess/engines/...` -- the longer form
+# silently matches nothing.
+target/
+**/target/
+engines/stockfish-19
+public/game.json
+*.log
+.DS_Store

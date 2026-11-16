@@ -1,0 +1,292 @@
+BUG REPORT — chess workbench
+============================
+
+Date: 2026-11-08
+Reporter: build agent
+Scope: chess/ (engine + tooling)
+Priority: BUG-1 and BUG-2 are release blockers for any measurement work.
+
+Summary
+-------
+Three bugs. One is mine (tooling), one is mine (engine), one is a repo
+hygiene failure by a subagent.
+
+  BUG-1  Race: sending `quit` immediately after `go` yields a partial search
+         and a garbage bestmove. Corrupts every ad-hoc measurement.
+  BUG-2  Engine returns `bestmove (none)` at low node budgets.
+  BUG-3  Scratch files left in repo root by a subagent (already deleted).
+
+
+================================================================
+BUG-1 — Stockfish/engine returns garbage move when `quit` races `go`
+================================================================
+
+SEVERITY: high (silently corrupts measurements; looks like an engine fault)
+COMPONENT: measurement tooling / how we drive engines from the shell
+STATUS: root-caused, fix identified
+
+SYMPTOM
+-------
+Stockfish 19 appears to "refuse to search". It emits:
+
+    info depth 1 seldepth 0 multipv 1 score cp 0 nodes 0 nps 0 ... pv
+    bestmove a2a3
+
+...i.e. depth 1, ZERO nodes, score 0, and the move `a2a3` regardless of the
+position. This looks exactly like a corrupted binary, an OOM, or a broken NNUE
+network. It is none of those.
+
+REPRODUCTION (deterministic-ish, ~60% failure rate)
+---------------------------------------------------
+    cd /data/user/0/dev.lumen.app/files/projects/playground
+    printf "uci\nisready\nposition startpos\ngo depth 8\nquit\n" \
+      | ./chess/engines/stockfish-19 2>&1 | grep bestmove
+
+Observed over 5 consecutive runs:
+
+    bestmove a2a3
+    bestmove a2a3
+    bestmove a2a3
+    bestmove d2d4 ponder d7d6      <- occasionally OK
+    bestmove e2e4                  <- occasionally OK
+
+So it is a RACE, not a deterministic fault. Runs that lose the race produce
+`a2a3` with 0 nodes; runs that win produce a real move.
+
+Same failure on arbitrary positions:
+
+    printf "uci\nisready\nposition fen 4k3/ppp2ppp/8/3q4/8/8/PPP2PPP/3QK3 w - - 0 1\ngo depth 8\nquit\n" \
+      | ./chess/engines/stockfish-19 2>&1 | grep -E "bestmove|score cp"
+
+    info depth 1 ... score cp 0 nodes 0 ... pv
+    bestmove a2a3
+    (then, next run)
+    info depth 1 ... score cp 931 nodes 36 ... pv d1e2 d5e4 ...
+    bestmove d1e2 ponder d5e4
+
+ROOT CAUSE
+----------
+`quit` is piped on stdin immediately after `go`. Stockfish's UCI loop reads
+`quit`, exits its search thread before any depth is completed, and prints a
+default/partial bestmove (`a2a3` happens to be the first generated move in some
+internal ordering, and is emitted with a zero-node info line).
+
+This is expected UCI behaviour: `quit` means "terminate". The error is on the
+CALLING SIDE for sending `quit` without waiting for `bestmove`.
+
+WHY IT MATTERED
+---------------
+Several measurements during this session used ad-hoc pipes like the above,
+including attempts to verify a tactics suite with Stockfish. Those results were
+meaningless. It also caused me to accuse a subagent of fabricating its
+"Stockfish agrees: cp 1047 / cp 675 / cp 419" claims — those claims were
+CORRECT, my verification was the broken part.
+
+FIX (verified, 5/5 correct)
+---------------------------
+Wait for `bestmove` before closing stdin. Any of:
+
+  a) Do not send `quit` at all until `bestmove` is observed:
+         (printf "uci\nisready\nposition fen <FEN>\ngo depth 12\n"; sleep 1; printf "quit\n") \
+           | ./chess/engines/stockfish-19
+
+  b) Better: use `chess/uci.js`, which reads until a line starting with
+     `bestmove` and only then quits. All harness tools (match.js, ladder.js,
+     nps.js, depth.js, style.js) already do this correctly.
+
+VERIFICATION OF FIX
+-------------------
+    for i in 1 2 3 4 5; do
+      (printf "uci\nisready\nposition fen 4k3/.../3QK3 w - - 0 1\ngo depth 12\n"; sleep 1; printf "quit\n") \
+        | ./chess/engines/stockfish-19 2>&1 | grep '^bestmove'
+    done
+
+    bestmove d1d5 ponder c7c6     (x5, identical)
+
+ACTION ITEMS
+------------
+[ ] Audit all scripts for `quit` immediately after `go`. Suspects: any shell
+    one-liners; depth.js/tactics.js if they spawn engines manually instead of
+    via chess/uci.js.
+[ ] Never measure an engine through a raw pipe again. Use chess/uci.js.
+[ ] Discard any Stockfish-derived number produced by an ad-hoc pipe during this
+    session (including the tactics cross-check attempt).
+
+
+================================================================
+BUG-2 — Engine returns `bestmove (none)` at low node budgets
+================================================================
+
+SEVERITY: high (engine emits an illegal/non-move; loses on time in real play)
+COMPONENT: chess/engine/src/search.rs
+STATUS: reproducible, NOT fixed
+
+SYMPTOM
+-------
+At small node budgets the engine emits `bestmove (none)` instead of a legal
+move. It also loses on the spot if a GUI treats that as an illegal move.
+
+REPRODUCTION (100% deterministic on kiwipete)
+---------------------------------------------
+    cd /data/user/0/dev.lumen.app/files/projects/playground
+    for n in 1 50 100 200 500 1000 1500 2000; do
+      echo -n "nodes $n -> "
+      printf "uci\nisready\nposition fen r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1\ngo nodes $n\nquit\n" \
+        | ./chess/engine/target/release/chessbot 2>&1 | grep '^bestmove'
+    done
+
+ACTUAL:
+    nodes 1     -> bestmove (none)
+    nodes 50    -> bestmove (none)
+    nodes 100   -> bestmove (none)
+    nodes 200   -> bestmove (none)
+    nodes 500   -> bestmove (none)
+    nodes 1000  -> bestmove (none)
+    nodes 1500  -> bestmove (none)
+    nodes 2000  -> bestmove d5e6        <- recovers here
+
+Also affects startpos:
+    position startpos / go nodes 1  ->  bestmove (none)
+
+EXPECTED: a legal move at every budget >= 1. Even a 1-node search must return
+something playable (first legal move is acceptable).
+
+LIKELY CAUSE (worth confirming)
+-------------------------------
+In `search()`, the iterative-deepening loop breaks out when `self.stopped`, and
+`best` is only assigned after a completed iteration:
+
+    for depth in 1..=max_depth {
+        let score = self.negamax(...);
+        if self.stopped { break; }        // <-- best is still 0
+        if self.pv[0].is_empty() { break; } // <-- best is still 0
+        best = self.pv[0][0];
+        ...
+    }
+
+With a very small node budget the budget is exhausted *during* depth 1, so
+`self.stopped` is true on the first iteration, `best` stays 0, and the UCI layer
+prints `bestmove (none)` for `mv == 0`.
+
+`pv[0]` can also be left empty if the root search returns without completing a
+PV, which is a second path to the same symptom.
+
+FIX (proposed, untested)
+------------------------
+1. Keep the best move found SO FAR across iterations, not only on completion:
+   assign `best`/`best_move` inside `negamax` as soon as a root move improves on
+   alpha, or
+2. Before the loop, pre-seed `best` with the first legal root move:
+       let mut list = MoveList::default();
+       pos.gen_legal(&mut list);
+       if let Some(&m) = list.as_slice().first() { best = m; }
+3. Also seed from the TT move if one exists for the root key.
+4. In uci.rs, never print `(none)` unless the position is genuinely terminal
+   (no legal moves). If `mv == 0`, fall back to the first legal move.
+
+Defence in depth: do (2) and (4). (2) makes the search correct; (4) guarantees
+the UCI layer can never emit `(none)` for a non-terminal position.
+
+TESTS TO ADD
+------------
+[ ] `search` at `nodes: 1` returns a legal move, for a set of ~10 positions.
+[ ] `search` at every budget in {1,2,5,10,50,100,500,1000} returns a move that
+    appears in `gen_legal`.
+[ ] UCI layer: `(none)` only when `gen_legal` is empty.
+
+IMPACT
+------
+- Any node-budgeted match at a low budget can produce random losses.
+- depth.js at `--budgets 1000` will be polluted by this (it warns but still
+  counts the row).
+- A real game with a tiny time control could forfeit on time.
+
+
+================================================================
+BUG-3 — Subagent left scratch files in the repo root
+================================================================
+
+SEVERITY: low
+STATUS: FIXED (files deleted by me)
+
+Four scratch files were written to the repository root instead of a temp dir:
+
+    ./.scan.js
+    ./.scan2.js
+    ./.v2.js
+    ./.final.js
+
+Deleted with:
+    rm -f .scan.js .scan2.js .v2.js .final.js
+
+ACTION ITEMS
+------------
+[ ] Tell subagents to use /tmp for scratch work, and to name deliverables
+    explicitly.
+[ ] `git status` is unusable in this repo (`fatal: bad object HEAD` — the object
+    store is damaged), so stray files are easy to miss. Consider `ls -a` checks
+    after delegated work.
+
+
+================================================================
+Appendix A — Things that were suspected and cleared
+================================================================
+
+These looked like bugs during the session and were NOT:
+
+1. "Stockfish is out of memory / NNUE failing"
+   Suspected because `Hash value 16` seemed to fail while `Hash value 1`
+   appeared to work. This was superstition: the real cause was BUG-1's race.
+   Neither hash size is broken. `free -m` shows ~250 MB free of 7.3 GB, so the
+   box IS memory-tight, but Stockfish's 16 MB default TT allocates fine.
+
+2. "The stockfish-19 binary is corrupted"
+   Cleared: md5 matches the original release download.
+       cd1abf53c6f2e501b112fa4e5fc26a65  chess/engines/stockfish-19
+       cd1abf53c6f2e501b112fa4e5fc26a65  /tmp/stockfish/stockfish-linux-arm64-universal
+
+3. "Subagent fabricated its Stockfish verification numbers"
+   Cleared. Its claims (cp 1047, cp 675, cp 419, ...) were CORRECT. My
+   verification returned nonsense because of BUG-1. This is the most important
+   correction in this report: a tooling bug made real work look fabricated.
+
+4. "Position 4k3/ppp2ppp/8/3q4/8/8/PPP2PPP/3QK3 is illegal or Stockfish
+   rejects it"
+   Cleared. The arbiter accepts it; Stockfish searches it fine once BUG-1 is
+   avoided. Note the position is deliberately lopsided (White has no rooks,
+   knights, c-pawn or f-pawn) but is legal.
+
+
+================================================================
+Appendix B — Correct way to drive an engine (reference)
+================================================================
+
+Use chess/uci.js. It reads stdout until a line beginning with `bestmove` and
+only then sends `quit`, and it reaps the child process:
+
+    const { Engine } = require('./chess/uci');
+    const e = await new Engine('chess/engines/stockfish-19', 'sf').init();
+    const r = await e.search({ fen, nodes: 20000 });
+    // r -> { bestmove, depth, score:{cp}|{mate}, nodes, nps, time, pv }
+    e.quit();
+
+If you must use a shell pipe, wait for `bestmove` before closing stdin:
+
+    (printf "uci\nisready\nposition fen <FEN>\ngo depth 12\n"; sleep 1; printf "quit\n") \
+      | ./chess/engines/stockfish-19
+
+
+================================================================
+Appendix C — Environment notes
+================================================================
+
+Host:  ARM64, 8 cores, 7.3 GB RAM (often ~250 MB free), Rust 1.99.1,
+       g++ 12.2, Node 18.20.4
+Thermal: this box throttles hard. Identical search, identical node count:
+           75,655 nodes ->  286 ms (265 knps)
+           75,655 nodes -> 1956 ms ( 39 knps)
+           75,655 nodes -> 4263 ms ( 18 knps)
+         => use fixed `--nodes`, never `--movetime`, for cross-session
+            comparisons. All harness tools interleave baseline/candidate runs.
+Git:    repository object store is damaged (`fatal: bad object HEAD`), so
+        commits are not possible and `git status` cannot be trusted.

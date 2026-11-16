@@ -1,0 +1,12 @@
+# Build for the host CPU.
+#
+# Measured on this box: -C target-cpu=native gives +18.7% nodes/sec (223k -> 265k)
+# with byte-identical moves. Free depth; no behavioural risk.
+#
+# PORTABILITY: the resulting binary is NOT portable between microarchitectures.
+# That is fine here because `setup-vm.sh` builds from source ON the VM, so it
+# compiles for whatever host it lands on. If a prebuilt binary is ever shipped in
+# chess-transfer.tar.gz, it must be rebuilt on the target or this must be removed
+# (or replaced with an explicit -C target-cpu=<arch>).
+[build]
+rustflags = ["-C", "target-cpu=native"]

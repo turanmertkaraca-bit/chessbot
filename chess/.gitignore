@@ -1,0 +1,19 @@
+# NOTE: patterns here are relative to THIS directory (chess/), so write
+# `engines/stockfish-19`, not `chess/engines/stockfish-19` -- the longer form
+# silently matches nothing.
+
+# Rust build output -- 59 MB of the 173 MB total. Never commit binaries;
+# gate.sh and setup-vm.sh both rebuild from source.
+target/
+**/target/
+
+# Stockfish binary: 96 MB and GPL-3.0. Not mine to redistribute; setup-vm.sh
+# downloads it and the local copy is rebuilt by that script.
+engines/stockfish-19
+
+# Generated game viewer output
+public/game.json
+
+# Scratch / local
+*.log
+.DS_Store

@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#12100e">
+<title>chessbot vs Stockfish</title>
+<style>
+  :root {
+    --bg: #12100e;
+    --panel: #1d1a17;
+    --line: #2f2a25;
+    --txt: #e8e2d9;
+    --dim: #9a9189;
+    --accent: #7fbf6a;
+    --warn: #d9a441;
+    --bad: #cf6b5c;
+    --light: #e9dcc3;
+    --dark: #7c9b6b;
+    --hl: rgba(255, 214, 102, 0.55);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; background: var(--bg); color: var(--txt);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    overscroll-behavior: none;
+  }
+  body { display: flex; flex-direction: column; min-height: 100vh; }
+
+  header {
+    padding: 10px 12px; border-bottom: 1px solid var(--line);
+    display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+  }
+  header h1 { font-size: 14px; margin: 0; font-weight: 600; letter-spacing: .02em; }
+  header .sub { font-size: 11px; color: var(--dim); }
+
+  #boardWrap { padding: 8px; }
+  #board {
+    width: 100%; aspect-ratio: 1 / 1; display: block;
+    border-radius: 6px; overflow: hidden;
+    box-shadow: 0 4px 20px rgba(0,0,0,.5);
+  }
+
+  .statusbar {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 6px 12px; font-size: 12px; color: var(--dim);
+    border-bottom: 1px solid var(--line);
+  }
+  .statusbar .move { color: var(--txt); font-weight: 600; }
+  .badge { padding: 1px 6px; border-radius: 4px; font-size: 10px; }
+  .badge.ours { background: #24402a; color: #9fdf86; }
+  .badge.sf { background: #3a2b22; color: #e0b48a; }
+
+  .controls {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
+    padding: 10px 12px;
+  }
+  button {
+    background: var(--panel); color: var(--txt); border: 1px solid var(--line);
+    border-radius: 8px; padding: 14px 6px; font-size: 15px; font-family: inherit;
+    font-weight: 600; cursor: pointer; user-select: none;
+    transition: background .1s, transform .05s;
+  }
+  button:active { transform: scale(.97); background: #2a251f; }
+  button.primary { background: #2b3f2c; border-color: #3d5a3e; color: #b8e8a4; }
+  button:disabled { opacity: .35; cursor: default; }
+  #next { grid-column: span 2; }
+
+  .evalbar {
+    height: 10px; margin: 0 12px 6px; border-radius: 5px; overflow: hidden;
+    background: #2a2a2a; display: flex;
+  }
+  #evalWhite { background: #e8e2d9; height: 100%; transition: width .18s ease; }
+  #evalBlack { background: #3a3a3a; height: 100%; flex: 1; }
+
+  .panel {
+    margin: 0 12px 12px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 8px; padding: 10px 12px; font-size: 12px; line-height: 1.6;
+  }
+  .panel .row { display: flex; justify-content: space-between; gap: 10px; }
+  .panel .k { color: var(--dim); }
+  .panel .v { text-align: right; }
+  .tag { color: var(--accent); }
+
+  .movelist {
+    margin: 0 12px 16px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px; max-height: 22vh; overflow-y: auto;
+    font-size: 12px; line-height: 1.8;
+  }
+  .movelist .mv { display: inline-block; min-width: 52px; padding: 0 4px; border-radius: 3px; cursor: pointer; }
+  .movelist .mv.us { color: #9fdf86; }
+  .movelist .mv.them { color: #e0b48a; }
+  .movelist .mv.cur { background: var(--hl); color: #12100e; font-weight: 700; }
+  .movelist .num { color: var(--dim); margin-right: 2px; }
+
+  .hint { padding: 0 12px 18px; font-size: 11px; color: var(--dim); line-height: 1.5; }
+  .hint b { color: var(--txt); font-weight: 600; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>chessbot <span style="color:var(--dim)">vs</span> Stockfish</h1>
+  <span class="sub" id="metaLine">loading…</span>
+</header>
+
+<div class="statusbar">
+  <span>
+    <span id="turnLabel">—</span>
+    <span class="badge" id="byBadge" style="display:none"></span>
+  </span>
+  <span class="move" id="moveLabel">start</span>
+</div>
+
+<div class="evalbar">
+  <div id="evalWhite" style="width:50%"></div>
+  <div id="evalBlack"></div>
+</div>
+
+<div id="boardWrap">
+  <svg id="board" viewBox="0 0 8 8" xmlns="http://www.w3.org/2000/svg" aria-label="chess board"></svg>
+</div>
+
+<div class="controls">
+  <button id="first" aria-label="first move">⏮</button>
+  <button id="prev" aria-label="previous move">◀</button>
+  <button id="next" class="primary" aria-label="next move">Next ▶</button>
+  <button id="last" aria-label="last move">⏭</button>
+</div>
+
+<div class="panel">
+  <div class="row"><span class="k">Stockfish eval</span><span class="v" id="evalText">—</span></div>
+  <div class="row"><span class="k">Moved by</span><span class="v" id="movedBy">—</span></div>
+  <div class="row"><span class="k">Search depth</span><span class="v" id="depthTxt">—</span></div>
+  <div class="row"><span class="k">Position</span><span class="v" id="statusTxt">—</span></div>
+</div>
+
+<div class="movelist" id="movelist"></div>
+
+<div class="hint">
+  Tap <b>Next ▶</b> to step through the game. Tap any move in the list to jump there.
+  Evaluations are Stockfish's own, from White's point of view (+ means White better).
+</div>
+
+<script>
+const PIECES = {
+  'K': '\u2654', 'Q': '\u2655', 'R': '\u2656', 'B': '\u2657', 'N': '\u2658', 'P': '\u2659',
+  'k': '\u265A', 'q': '\u265B', 'r': '\u265C', 'b': '\u265D', 'n': '\u265E', 'p': '\u265F'
+};
+
+let game = null;
+let idx = 0;
+
+function parseBoard(boardFen) {
+  const rows = boardFen.split('/');
+  const grid = [];
+  for (let r = 0; r < 8; r++) {
+    const row = [];
+    for (const ch of rows[r]) {
+      if (/[1-8]/.test(ch)) { for (let i = 0; i < +ch; i++) row.push(null); }
+      else row.push(ch);
+    }
+    grid.push(row);
+  }
+  return grid;
+}
+
+function render() {
+  if (!game) return;
+  const p = game.plies[idx];
+  const grid = parseBoard(p.board);
+  const svg = document.getElementById('board');
+  const NS = 'http://www.w3.org/2000/svg';
+  svg.innerHTML = '';
+
+  for (let r = 0; r < 8; r++) {
+    for (let f = 0; f < 8; f++) {
+      const rect = document.createElementNS(NS, 'rect');
+      rect.setAttribute('x', f); rect.setAttribute('y', r);
+      rect.setAttribute('width', 1); rect.setAttribute('height', 1);
+      rect.setAttribute('fill', (r + f) % 2 === 0 ? 'var(--light)' : 'var(--dark)');
+      svg.appendChild(rect);
+    }
+  }
+
+  // highlight from/to of the move that produced this position
+  if (p.move) {
+    const files = 'abcdefgh';
+    const from = p.move.slice(0, 2), to = p.move.slice(2, 4);
+    for (const sq of [from, to]) {
+      const f = files.indexOf(sq[0]);
+      const r = 8 - parseInt(sq[1], 10);
+      const rect = document.createElementNS(NS, 'rect');
+      rect.setAttribute('x', f); rect.setAttribute('y', r);
+      rect.setAttribute('width', 1); rect.setAttribute('height', 1);
+      rect.setAttribute('fill', 'var(--hl)');
+      rect.setAttribute('opacity', '0.5');
+      svg.appendChild(rect);
+    }
+  }
+
+  for (let r = 0; r < 8; r++) {
+    for (let f = 0; f < 8; f++) {
+      const pc = grid[r][f];
+      if (!pc) continue;
+      const t = document.createElementNS(NS, 'text');
+      t.setAttribute('x', f + 0.5); t.setAttribute('y', r + 0.78);
+      t.setAttribute('font-size', '0.85');
+      t.setAttribute('text-anchor', 'middle');
+      t.setAttribute('font-family', 'serif');
+      t.setAttribute('fill', pc === pc.toUpperCase() ? '#ffffff' : '#1a1a1a');
+      t.setAttribute('stroke', pc === pc.toUpperCase() ? '#222' : '#e8e8e8');
+      t.setAttribute('stroke-width', '0.012');
+      t.textContent = PIECES[pc] || '';
+      svg.appendChild(t);
+    }
+  }
+
+  // coordinates
+  const files = 'abcdefgh';
+  for (let f = 0; f < 8; f++) {
+    const t = document.createElementNS(NS, 'text');
+    t.setAttribute('x', f + 0.5); t.setAttribute('y', 7.93);
+    t.setAttribute('font-size', '0.22'); t.setAttribute('text-anchor', 'middle');
+    t.setAttribute('fill', '#00000066');
+    t.setAttribute('font-family', 'monospace');
+    t.textContent = files[f];
+    svg.appendChild(t);
+  }
+
+  // labels
+  document.getElementById('moveLabel').textContent = p.move ? `${p.ply}. ${p.san}` : 'start';
+  document.getElementById('turnLabel').textContent = p.side === 'white' ? 'White to move' : 'Black to move';
+
+  const badge = document.getElementById('byBadge');
+  if (p.by === 'ours' || p.by === 'sf') {
+    badge.style.display = '';
+    badge.className = 'badge ' + (p.by === 'ours' ? 'ours' : 'sf');
+    badge.textContent = p.by === 'ours' ? 'chessbot' : 'stockfish';
+  } else badge.style.display = 'none';
+
+  document.getElementById('evalText').textContent = p.evalText;
+  document.getElementById('movedBy').textContent =
+    p.by === 'ours' ? 'chessbot' : p.by === 'sf' ? 'Stockfish' : '—';
+  document.getElementById('depthTxt').textContent = p.depth != null ? p.depth : '—';
+  document.getElementById('statusTxt').textContent = p.status;
+
+  // eval bar, clamped to +/- 8 pawns
+  const cp = Math.max(-800, Math.min(800, p.evalCp ?? 0));
+  const pct = 50 + (cp / 800) * 50;
+  document.getElementById('evalWhite').style.width = pct + '%';
+
+  // buttons
+  document.getElementById('first').disabled = idx === 0;
+  document.getElementById('prev').disabled = idx === 0;
+  document.getElementById('next').disabled = idx >= game.plies.length - 1;
+  document.getElementById('last').disabled = idx >= game.plies.length - 1;
+
+  // movelist current marker
+  document.querySelectorAll('.movelist .mv').forEach((el) => {
+    el.classList.toggle('cur', +el.dataset.idx === idx);
+  });
+  const cur = document.querySelector('.movelist .mv.cur');
+  if (cur) cur.scrollIntoView({ block: 'nearest' });
+}
+
+function buildMovelist() {
+  const ml = document.getElementById('movelist');
+  ml.innerHTML = '';
+  let num = 1;
+  game.plies.forEach((p, i) => {
+    if (i === 0) return;
+    // `p.side` is the side to move AFTER this move, so the mover is the opposite.
+    const moverIsWhite = p.side === 'black';
+    if (moverIsWhite) {
+      const n = document.createElement('span');
+      n.className = 'num';
+      n.textContent = num + '.';
+      ml.appendChild(n);
+      num++;
+    }
+    const span = document.createElement('span');
+    span.className = 'mv ' + (p.by === 'ours' ? 'us' : 'them');
+    span.dataset.idx = i;
+    span.textContent = p.san;
+    span.onclick = () => { idx = i; render(); };
+    ml.appendChild(span);
+    ml.appendChild(document.createTextNode(' '));
+  });
+}
+
+async function load() {
+  const res = await fetch('game.json', { cache: 'no-store' });
+  game = await res.json();
+  const m = game.meta;
+  document.getElementById('metaLine').textContent =
+    `${m.opponent} · we play ${m.ourSide} · ${m.plies} plies · ${m.result}`;
+  buildMovelist();
+  idx = 0;
+  render();
+}
+
+document.getElementById('next').onclick = () => { if (idx < game.plies.length - 1) { idx++; render(); } };
+document.getElementById('prev').onclick = () => { if (idx > 0) { idx--; render(); } };
+document.getElementById('first').onclick = () => { idx = 0; render(); };
+document.getElementById('last').onclick = () => { idx = game.plies.length - 1; render(); };
+
+// keyboard for desktop analysis
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowRight') document.getElementById('next').click();
+  if (e.key === 'ArrowLeft') document.getElementById('prev').click();
+  if (e.key === 'Home') document.getElementById('first').click();
+  if (e.key === 'End') document.getElementById('last').click();
+});
+
+load().catch((e) => {
+  document.getElementById('metaLine').textContent = 'failed to load game.json: ' + e.message;
+});
+</script>
+</body>
+</html>
