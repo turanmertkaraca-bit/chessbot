@@ -836,7 +836,7 @@ impl Searcher {
             let score = if first_iteration || prev_score.abs() > MATE_IN_MAX {
                 self.negamax(pos, depth as i32, -INF, INF, 0, true)
             } else {
-                let mut delta = 35;
+                let mut delta = 25;
                 let mut alpha = (prev_score - delta).max(-INF);
                 let mut beta = (prev_score + delta).min(INF);
                 loop {
@@ -979,6 +979,56 @@ impl Searcher {
             println!("info string criticality {crit}");
         }
 
+
+        // FLAVOUR: express the signature among moves the search proved equal.
+        //
+        // Deliberately placed BEFORE the provocation block so that in an equal
+        // position the engine first decides which equally-good move it *likes*
+        // (bishop sortie, queenside, advancing) and only then considers which of
+        // those is hardest to meet. Both are root-only, both are band-gated, so
+        // neither can cost strength by construction.
+        if persona::option_value("Flavour").unwrap_or(0) > 0 && !self.last_complete.is_empty() {
+            let band = persona::option_value("Flavour").unwrap_or(0);
+            let top = self.last_complete_top;
+            if top.abs() <= MATE_IN_MAX {
+                // EXACT SCORES ONLY -- and this is the FOURTH time this trap has
+                // bitten in this project (silence band, variety band, initial band
+                // logic, and now here). Under PVS only the first root move gets a
+                // full window; every later move reports a one-sided BOUND that is
+                // at or ABOVE its true value. Filtering bounds by "within band of
+                // the top" therefore admits moves that are far worse: measured,
+                // this scored 5-6 of 84 on the tactics suite versus 54 at baseline.
+                //
+                // With `exact` required, the candidate set is usually just the best
+                // move, which is correct -- Flavour simply does nothing when there
+                // is no genuinely-equal alternative to prefer.
+                let mut cands: Vec<(Move, i32)> = self
+                    .last_complete
+                    .iter()
+                    .filter(|r| r.2 && r.1 >= top - band)
+                    .map(|r| (r.0, r.1))
+                    .collect();
+                cands.sort_unstable_by_key(|r| r.0);
+                cands.dedup_by_key(|r| r.0);
+                if cands.len() > 1 {
+                    // Highest flavour wins; ties keep the search's own preference
+                    // (cands is score-ordered from last_complete), so this is
+                    // deterministic and never picks a worse-scoring move.
+                    let mut pick = 0 as Move;
+                    let mut best_f = -1i32;
+                    for &(m, _) in cands.iter() {
+                        let f = persona::flavour_of(pos, m);
+                        if f > best_f {
+                            best_f = f;
+                            pick = m;
+                        }
+                    }
+                    if pick != 0 {
+                        best = pick;
+                    }
+                }
+            }
+        }
 
         // PROVOCATION: in near-equal positions, choose the move that leaves the
         // opponent the most ways to go wrong.

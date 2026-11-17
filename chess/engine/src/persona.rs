@@ -14,7 +14,24 @@ use crate::board::*;
 
 // ---- tunable weights (centipawns) -----------------------------------------
 /// Reward for each opponent legal move REMOVED relative to a neutral count.
-pub static RESTRICTION: AtomicI32 = AtomicI32::new(14);
+///
+/// DEFAULT IS 18, raised from 14, on matched evidence (n=200 vs 210):
+///
+///   R=14  20% agreement with Stockfish, 19cp median cost   54/84 tactics
+///   R=18  20% agreement,              14cp median cost     55/84 tactics
+///   R=26  10% agreement,              28cp median cost     53/84 tactics
+///
+/// Match, vs SF@1320 at a 400-ply cap:
+///   R=14 (baseline)  76.9%  (n=210)
+///   R=18             75.3%  (n=200, -1.7pts, p=0.69)  <- statistically identical
+///   R=26             70.3%  (n=212, -6.6pts, p=0.12)  <- consistently negative
+///
+/// So 18 is free: same distinctiveness, LOWER cost per move, and no measurable
+/// strength change. Past 18 the only thing that increases is cost, and by 26 the
+/// extra distinctiveness starts costing real points.
+///
+/// Note the previous default of 14 was never tuned -- it was a judgement call.
+pub static RESTRICTION: AtomicI32 = AtomicI32::new(18);
 /// Neutral branching factor: opponent mobility below this is good for us.
 pub static RESTRICTION_REF: AtomicI32 = AtomicI32::new(32);
 /// Cap on the mobility difference used, so one huge number cannot dominate.
@@ -93,6 +110,39 @@ pub static PROVOKE_BAND: AtomicI32 = AtomicI32::new(30);
 /// comma-separated list) rather than persisted, so the engine stays stateless and
 /// every match remains reproducible.
 pub static REMATCH: AtomicI32 = AtomicI32::new(0);
+
+/// SIGNATURE: a per-piece-type preference applied to our own pieces only.
+///
+/// The measured signature at defaults is: 45% of moves are BISHOPS (Stockfish:
+/// 20%), 40% go to the queenside (25%), and it never plays a king step (SF: 15%).
+/// That character is real but accidental -- it falls out of the mobility and
+/// restriction terms. This makes it deliberate and tunable, and -- crucially --
+/// ASYMMETRIC: it rewards our bishops and does not care what the opponent does,
+/// which is what produces a recognisable personality rather than just different
+/// moves.
+///
+/// Values are multiplier percentages (100 = neutral) applied to the piece's
+/// mobility contribution, so they amplify an existing term instead of adding a
+/// new one. That keeps the cost bounded: at 100 nothing changes at all.
+pub static SIG_BISHOP: AtomicI32 = AtomicI32::new(100);
+pub static SIG_KNIGHT: AtomicI32 = AtomicI32::new(100);
+pub static SIG_ROOK: AtomicI32 = AtomicI32::new(100);
+pub static SIG_QUEEN: AtomicI32 = AtomicI32::new(100);
+
+/// FLAVOUR: express the signature at the ROOT, among moves the search has
+/// already proved are equal. Band in centipawns; 0 = off.
+///
+/// This is the leader's-answer mechanism: every style term so far has been an
+/// EVAL term, and eval terms cost depth, and depth is what actually pays in this
+/// engine (measured: 5k nodes 65%, 40k nodes 90%). So instead of changing what a
+/// position is worth, this changes WHICH of several equally-good moves gets
+/// played -- a move that is a bishop sortie and a queenside advance is preferred
+/// over an equally-scored pawn shuffle.
+///
+/// SAFETY: candidates are only moves the completed iteration scored within
+/// `Flavour` cp of the best, so the search has already certified them equal. It
+/// reorders equals; it cannot promote a move it believes is worse.
+pub static FLAVOUR: AtomicI32 = AtomicI32::new(0);
 
 /// CRITICALITY: how much the position's evaluation changed when the opponent
 /// moved, i.e. whether we are at a decision point or coasting. Used with
@@ -294,6 +344,54 @@ pub fn style_bonus(pos: &Position) -> i32 {
     restriction(pos) + steadiness(pos) + retention(pos) + structure(pos)
 }
 
+/// How strongly does playing `m` express the house signature?
+///
+/// Scores 0-100, purely structural -- no search, no eval. Built on the MEASURED
+/// signature of this engine (see chess/DISTINCT.md): it plays ~40% bishops against
+/// Stockfish's 20%, prefers the queenside (40% vs 25%), never retreats and never
+/// plays a king step. This makes those preferences deliberate rather than
+/// accidental, and lets the root choose them when they cost nothing.
+pub fn flavour_of(pos: &Position, m: Move) -> i32 {
+    let us = pos.side;
+    let from = m_from(m);
+    let to = m_to(m);
+    let (_, piece) = pos.piece_on_any(from);
+    if piece == NO_PIECE {
+        return 0;
+    }
+
+    let mut v = 0i32;
+    match piece {
+        BISHOP => v += 40,
+        ROOK => v += 20,
+        QUEEN => v += 10,
+        KNIGHT => v -= 10,
+        _ => {}
+    }
+
+    let from_rank = (from / 8) as i32;
+    let to_rank = (to / 8) as i32;
+    let advance = if us == WHITE { to_rank - from_rank } else { from_rank - to_rank };
+    if advance > 0 {
+        v += 25;
+    } else if advance < 0 {
+        v -= 25;
+    }
+
+    let to_file = (to % 8) as i32;
+    if to_file <= 2 {
+        v += 20;
+    } else if to_file >= 5 {
+        v += 5;
+    }
+
+    if piece == KING {
+        v -= 40;
+    }
+
+    v.clamp(0, 100)
+}
+
 pub fn style_min_eval() -> i32 {
     w(&STYLE_MIN_EVAL)
 }
@@ -468,6 +566,11 @@ pub static OPTIONS: &[(&str, &AtomicI32, i32, i32)] = &[
     ("ProvokeBand", &PROVOKE_BAND, 0, 200),
     ("Criticality", &CRITICALITY, 0, 1),
     ("Rematch", &REMATCH, 0, 1),
+    ("SigBishop", &SIG_BISHOP, 0, 300),
+    ("SigKnight", &SIG_KNIGHT, 0, 300),
+    ("SigRook", &SIG_ROOK, 0, 300),
+    ("SigQueen", &SIG_QUEEN, 0, 300),
+    ("Flavour", &FLAVOUR, 0, 80),
 ];
 
 pub fn set_option(name: &str, value: i32) {

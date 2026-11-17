@@ -17,8 +17,19 @@ FAIL=0
 note() { printf '%-34s %s\n' "$1" "$2"; }
 
 # 1. build, zero warnings
-W=$( (cd chess/engine && cargo build --release 2>&1) | grep -c '^warning' || true)
-if [ "$W" -eq 0 ]; then note "build warnings" "0 OK"; else note "build warnings" "$W FAIL"; FAIL=1; fi
+#
+# BUILD FAILURE MUST BE CAUGHT SEPARATELY FROM WARNINGS. During development a
+# compile error was masked by `cargo build | grep -c '^warning'` returning 0 while
+# an old binary sat on disk -- several measurements silently ran against stale
+# code. Check the exit status, then the warning count.
+BUILD_OUT=$(cd chess/engine && cargo build --release 2>&1)
+BUILD_RC=$?
+if [ "$BUILD_RC" -ne 0 ]; then
+  note "build" "FAILED (see below)"; echo "$BUILD_OUT" | grep -E '^error' | head -5; FAIL=1
+else
+  W=$(echo "$BUILD_OUT" | grep -c '^warning' || true)
+  if [ "$W" -eq 0 ]; then note "build warnings" "0 OK"; else note "build warnings" "$W FAIL"; FAIL=1; fi
+fi
 
 # 2. unit tests
 T=$( (cd chess/engine && cargo test --release 2>&1) | grep -o '[0-9]* passed' | head -1 | cut -d' ' -f1)

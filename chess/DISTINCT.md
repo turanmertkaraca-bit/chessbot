@@ -22,6 +22,26 @@ so both numbers are always reported together.
 **We pick a different move from Stockfish 83% of the time, at a cost of about a
 fifth of a pawn.** That is a genuinely different player, not a weak imitation.
 
+## RESOLVED: the default is now StyleRestriction=18
+
+`StyleRestriction` was raised from 14 to 18 on matched evidence. Three points were
+measured on the same 20-position set and then each was run as a full match:
+
+| setting | agreement | cost | tactics | match (vs SF@1320, 400-ply cap) |
+|---|---|---|---|---|
+| R=14 (old default) | 20% | 19cp | 54/84 | 76.9% (n=210) |
+| **R=18 (new default)** | **20%** | **14cp** | **55/84** | **75.3% (n=200), −1.7pts, p=0.69** |
+| R=26 | **10%** | 28cp | 53/84 | **70.3% (n=212), −6.6pts, p=0.12** |
+
+**18 is free.** Same 20% agreement as 14, but lower cost per move and no measurable
+strength change. It does raise nodes-to-depth-8 from 1,213,077 to 1,385,981
+(+14%) — the extra restriction makes the search slightly more expensive per ply —
+and that is the honest cost of it.
+
+**26 is the "maximum distinctiveness" setting**, at 10% agreement. Its match point
+estimate is consistently negative across six incremental runs, though p=0.12 does
+not clear the bar. Treat it as an option with a known price, not a default.
+
 ## What produces the distinctiveness
 
 `StyleRestriction` is the main lever, and it saturates early:

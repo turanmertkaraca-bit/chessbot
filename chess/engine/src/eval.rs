@@ -5,6 +5,23 @@ use crate::board::*;
 use crate::attacks::{file_of, tables, BLACK, WHITE};
 
 pub const MG_VAL: [i32; 6] = [100, 320, 330, 500, 900, 20000];
+
+#[inline]
+fn persona_knight() -> i32 {
+    crate::persona::option_value("SigKnight").unwrap_or(100)
+}
+#[inline]
+fn persona_bishop() -> i32 {
+    crate::persona::option_value("SigBishop").unwrap_or(100)
+}
+#[inline]
+fn persona_rook() -> i32 {
+    crate::persona::option_value("SigRook").unwrap_or(100)
+}
+#[inline]
+fn persona_queen() -> i32 {
+    crate::persona::option_value("SigQueen").unwrap_or(100)
+}
 pub const EG_VAL: [i32; 6] = [120, 300, 330, 550, 950, 20000];
 
 // Piece-square tables, from white's perspective, a1 = index 0.
@@ -317,18 +334,19 @@ pub fn evaluate(pos: &Position) -> i32 {
     // mobility (very cheap: count knight+bishop moves)
     for color in [WHITE, BLACK] {
         let own = pos.occ[color];
-        let mut mob = 0i32;
+        let mut nmob = 0i32;
         let mut nb = pos.bb[color][KNIGHT];
         while nb != 0 {
             let sq = nb.trailing_zeros() as usize;
             nb &= nb - 1;
-            mob += (t.knight[sq] & !own).count_ones() as i32;
+            nmob += (t.knight[sq] & !own).count_ones() as i32;
         }
+        let mut bmob = 0i32;
         let mut bb = pos.bb[color][BISHOP];
         while bb != 0 {
             let sq = bb.trailing_zeros() as usize;
             bb &= bb - 1;
-            mob += (crate::attacks::bishop_attacks(sq, pos.all) & !own).count_ones() as i32;
+            bmob += (crate::attacks::bishop_attacks(sq, pos.all) & !own).count_ones() as i32;
         }
         // ROOK AND QUEEN MOBILITY WAS MISSING ENTIRELY.
         //
@@ -361,7 +379,31 @@ pub fn evaluate(pos: &Position) -> i32 {
             qmob += (att & !own).count_ones() as i32;
         }
 
-        let v = mob * 2 + rmob * 2 + qmob;
+        // Signature multipliers, applied to OUR own pieces only (see persona).
+        // Asymmetry is the point: a preference that applies to one side produces
+        // a recognisable style, whereas a symmetric term just changes both sides
+        // equally and cancels out.
+        //
+        // The multipliers are percentages (100 = neutral), so the defaults are a
+        // no-op and the term can only add character on request.
+        // KNIGHT and BISHOP get separate multipliers, so 100 really is neutral for
+        // both. (Averaging them into one factor made the defaults non-neutral:
+        // nodes-to-depth-8 moved 1,213,077 -> 1,314,026 at "neutral", which is how
+        // this was caught.)
+        let (w_n, w_b, w_r, w_q) = if color == pos.side {
+            (
+                persona_knight(),
+                persona_bishop(),
+                persona_rook(),
+                persona_queen(),
+            )
+        } else {
+            (100, 100, 100, 100)
+        };
+        let v = (nmob * w_n / 100) * 2
+            + (bmob * w_b / 100) * 2
+            + (rmob * w_r / 100) * 2
+            + (qmob * w_q / 100);
         if color == WHITE {
             mg += v;
         } else {
