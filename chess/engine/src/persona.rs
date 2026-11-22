@@ -88,6 +88,18 @@ pub static HUMAN_BLIND: AtomicI32 = AtomicI32::new(30);
 /// trivially beaten, which defeats the purpose of the testbed.
 pub static HUMAN_MAX_LOSS: AtomicI32 = AtomicI32::new(90);
 
+/// WHICH blind spot the modelled human has. Independent mechanisms, so a feature
+/// tuned against one can be VALIDATED against another it was never tuned on. Without
+/// that cross-check, "we beat the model" may just mean "we fit the model".
+///
+///   0 = off
+///   1 = QUIET-THREAT blind spot  (miss moves whose point is a quiet threat)
+///   2 = HORIZON blind spot       (miss deep tactical moves; prefer immediate capture)
+///   3 = LAZY blind spot          (miss the move that requires the most work: prefer
+///                                 the move closest to the one that "looks natural",
+///                                 i.e. the smallest piece displacement / most captures)
+pub static HUMAN_SPOT: AtomicI32 = AtomicI32::new(1);
+
 /// PROVOCATION: in positions that are within `ProvokeBand` cp of equal, prefer
 /// the root move that gives the opponent the most replies which are actually BAD
 /// for them. Costs nothing by construction -- the candidate set is moves the
@@ -99,6 +111,36 @@ pub static HUMAN_MAX_LOSS: AtomicI32 = AtomicI32::new(90);
 pub static PROVOKE: AtomicI32 = AtomicI32::new(0);
 /// Only provoke when our own eval is within this many cp of 0.
 pub static PROVOKE_BAND: AtomicI32 = AtomicI32::new(30);
+
+/// INITIATIVE: "the best defense is offense". Reward attacking the enemy king and
+/// keeping THEIR pieces tied down, instead of avoiding tension.
+///
+/// This is deliberately the OPPOSITE of `Steadiness`. `Steadiness` penalises our
+/// pieces standing on contested squares -- i.e. it pays us to reduce tension, wait,
+/// and stay safe. That is a legitimate style, but it is a defensive one, and it is
+/// why the measured signature was "advance 100%, but capture only 18%" with a
+/// king that wandered: the engine was allergic to commitment.
+///
+/// What this term measures, all cheap and static (no extra search):
+///
+///   king_pressure  - how many squares in the enemy king's ring we attack, plus a
+///                    bonus if the enemy king has lost its pawn shield
+///   pin_pressure   - enemy non-pawn pieces that are attacked but not defended, or
+///                    that are attacked by something cheaper (they must respond)
+///   tempo_bonus    - a flat reward for giving check, which forces the reply
+///
+/// Everything is ASYMMETRIC -- it only counts pressure on THEIR king and THEIR
+/// pieces -- because a symmetric term cancels out and produces no character.
+///
+/// Kept well below a pawn at full default so it can reorder near-equal lines but
+/// never justify hanging material. Scaled down when we are materially behind, so it
+/// cannot talk the engine out of defending a lost position.
+pub static INITIATIVE: AtomicI32 = AtomicI32::new(0);
+/// Cap on the king-ring pressure component, so one huge number cannot dominate.
+pub static INITIATIVE_CLAMP: AtomicI32 = AtomicI32::new(8);
+/// Weight for the tension component. When positive this REVERSES part of
+/// `Steadiness`: we want our pieces on contested squares, not off them.
+pub static INITIATIVE_TENSION: AtomicI32 = AtomicI32::new(0);
 
 /// REMATCH: avoid repeating the exact move we played in a position before.
 ///
@@ -150,6 +192,36 @@ pub static FLAVOUR: AtomicI32 = AtomicI32::new(0);
 /// reports a number, it does not change play.
 pub static CRITICALITY: AtomicI32 = AtomicI32::new(0);
 
+/// PREDATOR: the "best defense is offense" root policy.
+///
+/// Every style term up to now changed what a POSITION is worth. This changes which
+/// of several near-equal MOVES is chosen, using three signals the engine already
+/// computes and currently throws away:
+///
+///   silence_of       - does the move create a quiet threat a human may not see?
+///   provocation_of   - does the move leave them more ways to go wrong?
+///   initiative       - does the move attack their king / tie their pieces down?
+///
+/// And one signal it should avoid:
+///
+///   simplification   - trading into a bare, quiet position. The user's brief is
+///                      explicit: never simplify, always keep a threat alive.
+///
+/// SAFETY: this reorders only moves the completed iteration already scored within
+/// `PredatorBand` cp of the best, and it re-scores its candidate set with full
+/// windows first (like `Variety` and `StyleSilence`), because PVS scores are BOUNDS
+/// and a bound-based filter admits moves that are far worse. It cannot promote a
+/// move the search believes is worse by more than the band.
+///
+/// Band is small on purpose. A trap that costs a pawn is not a trap, it is a
+/// blunder, and this project has already measured that style terms which trade real
+/// strength for character (StyleRetention=8) lose 14 points.
+pub static PREDATOR: AtomicI32 = AtomicI32::new(0);
+/// How many centipawns of "near-equal" the predator policy may reorder within.
+pub static PREDATOR_BAND: AtomicI32 = AtomicI32::new(30);
+/// Weight on avoiding simplification (captures/exchanges that leave a bare board).
+pub static PREDATOR_NOSIMPLIFY: AtomicI32 = AtomicI32::new(0);
+
 /// Hard cap on how much variety can ever cost. If the band would admit a move
 /// worse than this, the move is excluded regardless of the setting.
 pub static VARIETY_MAX_BAND: AtomicI32 = AtomicI32::new(60);
@@ -162,7 +234,12 @@ fn w(a: &AtomicI32) -> i32 {
 /// True if any style term is enabled at all. Lets `evaluate` skip all the work.
 #[inline]
 pub fn style_active() -> bool {
-    w(&RESTRICTION) != 0 || w(&STEADINESS) != 0 || w(&RETENTION) != 0 || w(&STRUCTURE) != 0
+    w(&RESTRICTION) != 0
+        || w(&STEADINESS) != 0
+        || w(&RETENTION) != 0
+        || w(&STRUCTURE) != 0
+        || w(&INITIATIVE) != 0
+        || w(&INITIATIVE_TENSION) != 0
 }
 
 /// Count the opponent's pseudo-legal moves. Pseudo-legal, not legal: `gen_legal`
@@ -333,6 +410,129 @@ fn structure(pos: &Position) -> i32 {
     score * weight
 }
 
+/// INITIATIVE: pressure on the enemy king and on their untied pieces.
+///
+/// "The best defense is offense" expressed as a number: we would rather keep THEM
+/// answering questions than sit on our own threats. Every component is asymmetric
+/// -- it counts pressure exerted on the opponent, never pressure received, so it
+/// produces character instead of cancelling out.
+///
+/// Deliberately cheap. This runs at every leaf, so it uses the attack tables and
+/// bitboards only: no move generation beyond what `opponent_move_count` already
+/// does elsewhere, no search.
+fn initiative(pos: &Position) -> i32 {
+    let weight = w(&INITIATIVE);
+    let tw = w(&INITIATIVE_TENSION);
+    if weight == 0 && tw == 0 {
+        return 0;
+    }
+    let us = pos.side;
+    let them = us ^ 1;
+    let t = tables();
+    let occ = pos.all;
+
+    let mut total = 0i32;
+
+    if weight != 0 {
+        // ---- 1. Attack the enemy king's ring -----------------------------
+        // Squares adjacent to (and including) their king that we attack. This is
+        // the standard "king danger" idea reduced to its cheapest form.
+        let ek = pos.king_sq(them);
+        let zone = t.king[ek] | (1u64 << ek);
+        let mut attacked = 0u64;
+
+        let mut p = pos.bb[us][PAWN];
+        while p != 0 {
+            let sq = p.trailing_zeros() as usize;
+            p &= p - 1;
+            attacked |= t.pawn[us][sq];
+        }
+        let mut n = pos.bb[us][KNIGHT];
+        while n != 0 {
+            let sq = n.trailing_zeros() as usize;
+            n &= n - 1;
+            attacked |= t.knight[sq];
+        }
+        let mut b = pos.bb[us][BISHOP] | pos.bb[us][QUEEN];
+        while b != 0 {
+            let sq = b.trailing_zeros() as usize;
+            b &= b - 1;
+            attacked |= bishop_attacks(sq, occ);
+        }
+        let mut r = pos.bb[us][ROOK] | pos.bb[us][QUEEN];
+        while r != 0 {
+            let sq = r.trailing_zeros() as usize;
+            r &= r - 1;
+            attacked |= rook_attacks(sq, occ);
+        }
+        let ring = (attacked & zone).count_ones() as i32;
+
+        // A king whose shield has gone is a king we can actually get at. Count how
+        // many of the three squares in front of their king are still pawn-guarded
+        // for THEM; each missing one is worth attacking.
+        let front = if them == WHITE { ek as i32 + 8 } else { ek as i32 - 8 };
+        let shield = if (0..64).contains(&front) {
+            let ring2 = t.king[front as usize] | (1u64 << front as usize);
+            (ring2 & pos.bb[them][PAWN]).count_ones() as i32
+        } else {
+            3 // off the board edge: treat as fully shielded, do not reward
+        };
+        let exposed = (3 - shield).max(0);
+
+        let clamp = w(&INITIATIVE_CLAMP).max(0);
+        let kp = (ring + exposed * 2).clamp(0, clamp);
+        total += kp * weight;
+
+        // ---- 2. Keep their pieces tied down ------------------------------
+        // Their non-pawn pieces that we attack. Cheap proxy for "they must react";
+        // an attacked piece is a piece that is not attacking us. We do NOT require
+        // it to be undefended -- even an equally-defended attack costs them a
+        // tempo, which is the point of the term.
+        let mut adv = 0u64;
+        let mut pp = pos.bb[us][PAWN];
+        while pp != 0 {
+            let sq = pp.trailing_zeros() as usize;
+            pp &= pp - 1;
+            adv |= t.pawn[us][sq];
+        }
+        let mut nn = pos.bb[us][KNIGHT];
+        while nn != 0 {
+            let sq = nn.trailing_zeros() as usize;
+            nn &= nn - 1;
+            adv |= t.knight[sq];
+        }
+        let mut bb = pos.bb[us][BISHOP] | pos.bb[us][QUEEN];
+        while bb != 0 {
+            let sq = bb.trailing_zeros() as usize;
+            bb &= bb - 1;
+            adv |= bishop_attacks(sq, occ);
+        }
+        let mut rr = pos.bb[us][ROOK] | pos.bb[us][QUEEN];
+        while rr != 0 {
+            let sq = rr.trailing_zeros() as usize;
+            rr &= rr - 1;
+            adv |= rook_attacks(sq, occ);
+        }
+        let their_pieces = pos.bb[them][KNIGHT]
+            | pos.bb[them][BISHOP]
+            | pos.bb[them][ROOK]
+            | pos.bb[them][QUEEN];
+        let tied = (adv & their_pieces).count_ones() as i32;
+        total += (tied.min(6)) * weight / 2;
+    }
+
+    if tw != 0 {
+        // ---- 3. Tension, REVERSED ----------------------------------------
+        // `Steadiness` subtracts for our pieces standing on squares the enemy
+        // attacks. This ADDS for it, i.e. pays for commitment and contact. When
+        // both are set the net effect is `tw - steadiness`, so setting them equal
+        // neutralises the defensive term while keeping the rest of the profile.
+        total += tension_squares(pos) * tw;
+    }
+
+    total
+}
+
 /// Total style adjustment in centipawns, from the side to move's point of view.
 /// Applied by `evaluate` AFTER the material/positional score, and only when we
 /// are not clearly worse, so style can never rescue a lost position by making
@@ -341,7 +541,7 @@ pub fn style_bonus(pos: &Position) -> i32 {
     if !style_active() {
         return 0;
     }
-    restriction(pos) + steadiness(pos) + retention(pos) + structure(pos)
+    restriction(pos) + steadiness(pos) + retention(pos) + structure(pos) + initiative(pos)
 }
 
 /// How strongly does playing `m` express the house signature?
@@ -562,6 +762,7 @@ pub static OPTIONS: &[(&str, &AtomicI32, i32, i32)] = &[
     ("HumanTopK", &HUMAN_TOPK, 2, 20),
     ("HumanBlind", &HUMAN_BLIND, 0, 100),
     ("HumanMaxLoss", &HUMAN_MAX_LOSS, 10, 400),
+    ("HumanSpot", &HUMAN_SPOT, 1, 3),
     ("Provoke", &PROVOKE, 0, 1),
     ("ProvokeBand", &PROVOKE_BAND, 0, 200),
     ("Criticality", &CRITICALITY, 0, 1),
@@ -571,6 +772,16 @@ pub static OPTIONS: &[(&str, &AtomicI32, i32, i32)] = &[
     ("SigRook", &SIG_ROOK, 0, 300),
     ("SigQueen", &SIG_QUEEN, 0, 300),
     ("Flavour", &FLAVOUR, 0, 80),
+    ("Initiative", &INITIATIVE, 0, 20),
+    ("InitiativeClamp", &INITIATIVE_CLAMP, 0, 20),
+    ("InitiativeTension", &INITIATIVE_TENSION, 0, 20),
+    ("Predator", &PREDATOR, 0, 1),
+    ("PredatorBand", &PREDATOR_BAND, 0, 80),
+    ("PredatorNoSimplify", &PREDATOR_NOSIMPLIFY, 0, 20),
+    ("OpponentModel", &OPPONENT_MODEL, 0, 1),
+    ("HumanSharpness", &HUMAN_SHARPNESS, 1, 30),
+    ("HumanVisibility", &HUMAN_VISIBILITY, 0, 200),
+    ("OpponentWidth", &OPPONENT_WIDTH, 2, 20),
 ];
 
 pub fn set_option(name: &str, value: i32) {
@@ -600,6 +811,196 @@ pub fn option_value(name: &str) -> Option<i32> {
 //   (a) hang a non-pawn piece to a winning capture (SEE < 0), or
 //   (b) leave their king in a position we can capture into.
 // More such replies = more chances for a human to pick one.
+/// How much does playing `m` express the PREDATOR character?
+///
+/// One number, higher = more in character. Built ONLY from signals already in this
+/// file, so it costs a handful of bitboard operations per candidate and needs no
+/// extra search. It is called on at most a few root candidates, never at a leaf.
+///
+/// Components, in the order they matter for the brief ("sneaky attacks, always a
+/// threat, never backs off"):
+///
+///   quiet threat   (weight 6) - the move creates a winning threat with no check and
+///                               no capture. This is the single most human-missable
+///                               class of move and the core of the brief.
+///   provocation    (weight 3) - the move leaves them more losing replies.
+///   king pressure  (weight 2) - the move attacks squares around their king.
+///   giving check   (weight 1) - forcing, but loud: a human sees it.
+///   SIMPLIFICATION (weight -N) - the move trades pieces/substances into a quieter
+///                               position. Negative because the brief says never
+///                               voluntarily simplify.
+pub fn predator_score(pos: &Position, m: Move) -> i32 {
+    let us = pos.side;
+    let them = us ^ 1;
+    let t = tables();
+    let mut v = 0i32;
+
+    // ---- quiet threat: the "he might not see it" move ----------------------
+    v += silence_of(pos, m) * 6;
+
+    // ---- provocation: how many ways can they now go wrong ------------------
+    v += provocation_of(pos, m) * 3;
+
+    // ---- pressure on their king -------------------------------------------
+    // Count how many of the 8 squares around their king this move newly attacks.
+    let mut after = *pos;
+    after.make_move(m);
+    let ek = after.king_sq(them);
+    let zone = t.king[ek] | (1u64 << ek);
+    let occ = after.all;
+    let mut attacked = 0u64;
+    let mut p = after.bb[us][PAWN];
+    while p != 0 {
+        let sq = p.trailing_zeros() as usize;
+        p &= p - 1;
+        attacked |= t.pawn[us][sq];
+    }
+    let mut n = after.bb[us][KNIGHT];
+    while n != 0 {
+        let sq = n.trailing_zeros() as usize;
+        n &= n - 1;
+        attacked |= t.knight[sq];
+    }
+    let mut b = after.bb[us][BISHOP] | after.bb[us][QUEEN];
+    while b != 0 {
+        let sq = b.trailing_zeros() as usize;
+        b &= b - 1;
+        attacked |= bishop_attacks(sq, occ);
+    }
+    let mut r = after.bb[us][ROOK] | after.bb[us][QUEEN];
+    while r != 0 {
+        let sq = r.trailing_zeros() as usize;
+        r &= r - 1;
+        attacked |= rook_attacks(sq, occ);
+    }
+    v += (attacked & zone).count_ones() as i32 * 2;
+
+    // ---- check: forcing, but the loudest move on the board -----------------
+    if after.in_check(them) {
+        v += 1;
+    }
+
+    // ---- NEVER VOLUNTARILY SIMPLIFY ---------------------------------------
+    // Penalise trading. Only applied to captures, because a quiet move does not
+    // reduce material. Scaled by how much material is being swapped off, and by
+    // whether it leaves a bare position.
+    let ns = w(&PREDATOR_NOSIMPLIFY);
+    if ns != 0 && pos.is_capture(m) {
+        let victim = if m_kind(m) == K_EP {
+            PAWN
+        } else {
+            pos.piece_on_any(m_to(m)).1
+        };
+        // A capture that wins material outright is not "simplification", it is just
+        // good. Only penalise trades that are roughly even, i.e. where the exchange
+        // is a swap rather than a win.
+        let see_val = crate::see::see(pos, m);
+        if see_val < 120 {
+            let big = matches!(victim, ROOK | QUEEN);
+            v -= ns * if big { 3 } else { 1 };
+        }
+    }
+
+    v
+}
+
+// ---- OPPONENT MODEL: expectimax against a fallible player -------------------
+//
+// EVERY other term in this file (and in this project) changes what a POSITION is
+// worth. They are all, structurally, eval tweaks, and that is exactly why they have
+// been incremental: a centipawn adjustment cannot escape the fact that the search
+// underneath is still assuming the opponent plays perfectly.
+//
+// Minimax is the assumption that broke this engine's distinctiveness. It drives the
+// engine toward the move that is best against BEST DEFENCE -- which is precisely the
+// move Stockfish plays. Measured: 25% agreement with Stockfish, and agreement rises
+// as the engine gets stronger, because a better search converges on the same answer.
+// You cannot beat that tendency with eval weights. You have to change the objective.
+//
+// So: at OPPONENT nodes, replace `max` (they play perfectly) with an EXPECTATION
+// over what a human is actually likely to play. Our own nodes stay maximin -- we
+// never rely on our own mistakes. The result maximises expected value against a
+// fallible player, which is a different (and for this project, the right) objective.
+//
+// THE HUMAN MODEL. Established result from human-vs-engine game data, and consistent
+// with this project's own finding that 56% of a 1320 opponent's errors are QUIET
+// THREAT misses: humans find good moves most of the time, but their error rate is
+// strongly biased toward moves that require seeing something quiet. Loud moves
+// (checks, captures, recaptures, promotions) are seen essentially always.
+//
+// We model the probability of the opponent choosing move `m` as a softmax over
+//
+//     score(m) + lambda * visibility(m)
+//
+// where `score(m)` is the true value of the move (from their point of view) and
+// `visibility(m)` is how loud/obvious the move is. `lambda` is negative-ish for
+// subtle moves, so a positional refutation that a human would overlook gets low
+// probability even though it is objectively best. Sharpness (`HumanSharpness`)
+// controls how close to perfect the model is: infinity recovers exact minimax,
+// which makes the whole feature continuously degradable to the baseline.
+pub static OPPONENT_MODEL: AtomicI32 = AtomicI32::new(0);
+/// How sharply the modelled human concentrates on their best visible move.
+/// Higher = closer to perfect play = closer to plain minimax.
+pub static HUMAN_SHARPNESS: AtomicI32 = AtomicI32::new(4);
+/// Weight on visibility relative to raw move quality. Higher = the opponent is
+/// modelled as more cue-driven and more likely to miss quiet moves.
+pub static HUMAN_VISIBILITY: AtomicI32 = AtomicI32::new(40);
+/// How many opponent replies to actually evaluate. The excluded mass is assigned to
+/// the modelled-likeliest remaining move, so this bounds cost without pretending the
+/// opponent has only K moves.
+pub static OPPONENT_WIDTH: AtomicI32 = AtomicI32::new(6);
+
+/// How salient ("loud") is `m` to a human player? Higher = harder to miss.
+///
+/// Deliberately simple and grounded in what is actually known about human error
+/// rather than a fitted model, because there is no human game corpus here to fit
+/// against. A check, a capture, a recapture and a promotion are the moves nobody
+/// overlooks; a quiet positional move that happens to refute a plan is the move that
+/// gets missed. This is the class of move the engine has been failing to exploit.
+pub fn visibility_of(pos: &Position, m: Move) -> i32 {
+    let us = pos.side;
+    let them = us ^ 1;
+    let mut v = 0i32;
+
+    // A capture draws the eye. Scale by what is being taken.
+    if pos.is_capture(m) {
+        let victim = if m_kind(m) == K_EP {
+            PAWN
+        } else {
+            pos.piece_on_any(m_to(m)).1
+        };
+        v += 30 + crate::eval::MG_VAL[victim.min(5)] / 10;
+    }
+    if is_promo(m) {
+        v += 40;
+    }
+
+    let mut after = *pos;
+    after.make_move(m);
+
+    // A check is the loudest thing on the board.
+    if after.in_check(them) {
+        v += 50;
+    }
+
+    // Does the move answer a threat against US? Then it is forced and obvious --
+    // humans find recaptures and forced replies. Approximate "was I under threat"
+    // by asking whether the opponent had a winning threat before the move.
+    let before_threats = threats_against(pos, them).count_ones() as i32;
+    let after_threats = threats_against(&after, them).count_ones() as i32;
+    if after_threats < before_threats {
+        // The move reduced their threats: it was a defensive necessity.
+        v += 20 * (before_threats - after_threats).min(3);
+    }
+
+    // THE BLIND SPOT: a move whose point is a QUIET threat it creates is the one
+    // humans miss. `silence_of` already measures exactly this, so reuse it as a
+    // NEGATIVE contribution -- it makes the move less likely to be found.
+    v -= silence_of(pos, m) * 6;
+
+    v
+}
+
 pub fn provocation_of(pos: &Position, m: Move) -> i32 {
     let us = pos.side;
     let them = us ^ 1;

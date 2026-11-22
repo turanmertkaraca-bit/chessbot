@@ -100,3 +100,21 @@ keeping at flat match score.
 
 Nothing in the feature list above beats more depth. Use `chess/nodes-depth.js`
 (deterministic to the node) to screen any change before spending a match on it.
+
+### The one exception, and it is a big one
+
+The "search-limited, not eval-limited" conclusion was measured on an eval whose
+piece-square tables were **vertically inverted** (`FINDINGS.md` §1b). On that eval,
+adding terms could not help, because the base it was built on was corrupt: it
+believed advancing a pawn was bad and that castling was unsafe. Fixing the
+orientation was worth **+381 Elo** and took SF@1320 from ~77% to **94.5% (n=220)**.
+
+So the revised statement is: **search is the binding constraint on a CORRECT eval.**
+The corollary is the practical lesson — when six eval terms in a row fail to help,
+that is evidence the eval is *broken*, not evidence that eval does not matter. The
+prior session concluded the latter. Check the foundation before abandoning the
+architecture.
+
+Current efficiency baseline after that fix: **2,312,870** nodes to depth 8, up from
+1,385,981, because the correct eval is more expensive per node. That is the number
+to beat now.

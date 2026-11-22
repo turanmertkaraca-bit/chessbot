@@ -6,6 +6,13 @@ stays in the individual docs (listed at the end).
 Everything here was measured at fixed node counts on this box. No claim is made
 without an n and a confidence interval.
 
+> **READ §1b FIRST.** The piece-square tables were read vertically inverted for the
+> entire life of this project up to now. Fixing it was worth **+381 Elo** and moved
+> SF@1320 from ~77% to **94.5%**. Every tuning number in every other document was
+> measured on the broken eval and should be treated as provisional until re-run.
+> In particular, "the engine is eval-limited? no, search-limited" was concluded on a
+> corrupt eval — see §3b for the corrected reading.
+
 ---
 
 ## 1. The honest current strength
@@ -15,16 +22,61 @@ without an n and a confidence interval.
 | `base400` — session start, correct baseline | 260 | 64.4% [58.6, 70.2] |
 | `q2final` — after retention/E1/E3/E5/LMR/native | 223 | 78.5% [73.1, 83.9] |
 | `egfix` — + endgame term | 217 | 76.7% [71.1, 82.4] |
+| **`pstfix` — + correct PST orientation** | **220** | **94.5% [91.5, 97.5]** |
 
-**Where it started vs where it is: +14 points, CI [6.1, 22.0], p=0.0005.**
+### 1b. THE BIGGEST FINDING IN THE PROJECT: the piece-square tables were upside down
 
-Two caveats that matter more than the headline:
+`PST_MG`/`PST_EG` in `eval.rs` are the standard PeSTO tables, and PeSTO prints them
+**rank 8 first** (index 0 = a8). `sq` in this engine is **a1=0**, so reading
+`PST[piece][sq]` reads the table vertically inverted. The code did exactly that.
+
+Measured, by walking a lone pawn up the e-file with the kings parked in the corners:
+
+```
+BEFORE   e2 387   e3 301   e4 253   e5 263   e6 295   e7 348
+AFTER    e2 300   e3 292   e4 295   e5 315   e6 398   e7 529
+```
+
+**Advancing a pawn cost 134 centipawns**, and a pawn had to reach the 7th rank just
+to be worth its starting value. The pawn table's rank-7 row
+(`98,134,61,95,68,126,34,-11`) was landing on rank 2. The same inversion put the
+middlegame king-safety row on rank 7, which is why the engine **never castled**:
+measured 0 castles in 59 castling opportunities across 8 games, and still 0 at
+40,000 nodes — that symptom is what led to the bug.
+
+**Why it survived so long, and the methodological lesson:** the buggy code used
+`sq` for White and `mirror(sq)` for Black, so *both colours read the same wrong
+slot*. A colour-symmetry test (`eval(fen) == -eval(mirrored)`) passes **exactly**
+with the bug in place. The tell was not asymmetry, it was **absurdity** — and the
+test that catches it pins monotonic-in-advancement, per colour, not symmetry.
+Both `advanced_pawn_beats_home_pawn` and `eval_is_colour_symmetric` are now in
+`tests.rs`, and the first was verified to FAIL when the inversion is re-introduced.
+
+**Evidence the fix is real (+381 Elo):**
+
+| Measurement | Result |
+|---|---|
+| Head-to-head vs the identical binary, 20 games | **90.0%**, 18 wins, 1 loss, 2 draws |
+| Same match with roles swapped | **90.0%** again — symmetric, so not a colour artefact |
+| vs Stockfish@1320 | **94.5%, n=220**, CI [91.5, 97.5], 220 distinct games |
+| As White / As Black | 97.7% / 91.4% |
+| tactics 12/12, tactics2 | **54/84 unchanged** |
+
+**Honest cost.** nodes-to-depth-8 goes **1,385,992 → 2,312,870 (+67%)**, and median
+depth at the 5,000-node match budget drops **4 → 3**. A more realistic eval makes
+the tree more expensive per ply. The match results say that trade is overwhelming,
+but it is a real trade, and **2,312,870 is now the node-efficiency baseline** — any
+future efficiency work must be measured against it, not the old 1,385,981.
+
+Two caveats from the previous session still stand:
 
 - The original 72.2% was **wrong**. The 200-ply cap scored truncated games as
   draws; games running past 200 plies actually scored 38%. The true starting point
   was 64.4%, not 72.2%.
-- **Long games are still the weakness**: ≥140 plies scores ~51%, <140 plies ~87%.
-  Nothing in this session fixed that, and it is the largest remaining gap.
+- **Long games remain the weakness** in the older data (≥140 plies ~51%). After the
+  PST fix mean game length dropped to **73 plies** and cap draws to **0.5%**, so
+  that specific framing may no longer apply — but it has NOT been re-measured
+  by game length, so do not claim it is fixed.
 
 ---
 
@@ -32,6 +84,7 @@ Two caveats that matter more than the headline:
 
 | Change | Effect | Evidence |
 |---|---|---|
+| **Correct PST orientation (tables were read rank-8-first as a1=0)** | **+381.7 Elo**; 77% → 94.5% vs SF@1320 | n=20 mirrored head-to-head 90.0% both ways; n=220 vs SF 94.5% [91.5, 97.5] |
 | `StyleRetention` 8 → 0 | **+14.0 pts** | n=219 vs 214, p=0.0015 |
 | `evaluate()` hoisted out of the move loop | **+48% nps** | 190k → 282k, identical moves |
 | `score_moves` stack buffer (no per-node `Vec`) | ~+7% nps | interleaved A/B |
@@ -122,6 +175,24 @@ node) before spending a match on anything.
 | rook+queen mobility in eval | **1,213,077** | **kept, −18%** |
 | cheap victim-value qsearch ordering (skip SEE) | 1,253,271 | reverted, 3% worse |
 | counter-move heuristic | 1,272,981 | reverted, 5% worse |
+| check-extension cap actually enforced | 1,385,992 | kept, **no measurable change** (correctness only) |
+| **correct PST orientation** | **2,312,870** | **kept — costs +67% nodes, worth +381 Elo** |
+
+The last row is the important one for reading this table. Every earlier row is
+measured at `StyleRestriction=18` with the **inverted** tables. Fixing the tables
+made the eval more realistic, which makes the tree more expensive per ply: the
+number went up 67% *while the engine got dramatically stronger*. **Node efficiency
+and strength are not the same axis**, and this is the first change in the project
+where they moved in opposite directions. The baseline for future efficiency work is
+now **2,312,870**, not 1,385,981.
+
+Also: `MAX_EXTENSIONS` was dead code for a long time — `self.extensions` was
+initialised and read but **never incremented**, so every in-check node on a path got
+`depth += 1` with no cap, the exact failure its own comment claimed to prevent. It
+is now threaded as a parameter through `negamax`/`recurse` with a `debug_assert!`.
+Measured effect: +11 nodes out of 1,385,992, i.e. nothing. It is a correctness fix,
+not an efficiency win; do not credit it with one.
+
 
 Both rejections are informative:
 
@@ -134,6 +205,13 @@ Both rejections are informative:
 
 ## 4. Bugs found (the real yield of this session)
 
+0. **The piece-square tables were read upside down** — see §1b. The single largest
+   defect in the engine's history: advancing a pawn cost 134cp, castling looked
+   unsafe, and the engine never castled in 59 opportunities. Worth **+381 Elo**.
+   It survived because both colours read the same wrong table slot, so every
+   colour-symmetry test passed. The guard is a per-colour
+   **monotonic-in-advancement** test, verified to fail when the inversion is
+   re-introduced.
 1. **`StyleRetention=8` costing 14 points** — unvalidated default from one n=30 run.
 2. **`score cp 0` on interrupted iterations** — every fixed-node search published a
    zero score and truncated PV, discarding real scores. Poisoned every

@@ -19,6 +19,17 @@ function arg(name, fallback) {
 const DEPTH = +arg('depth', 8);
 const LIMIT = +arg('positions', 16);
 const ENGINE = arg('engine', path.join(__dirname, 'engine/target/release/chessbot'));
+// BASELINE IS THE CURRENT SHIPPED BUILD, and it must be updated whenever the
+// engine's node profile legitimately changes. It used to be hard-coded to
+// 1477036, which was the pre-rook+queen-mobility number, so `better` was ALWAYS
+// true at current defaults and the tool could not fail. A metric that cannot fail
+// is not a metric.
+//
+// 2,312,870 is the POST-PST-FIX value. Reading the piece-square tables the right
+// way up cost +67% nodes (1,385,992 -> 2,312,870) because a more realistic eval
+// makes the tree more expensive per ply; that trade was worth +381 Elo and 94.3%
+// against Stockfish@1320, so the higher number is the correct baseline now.
+const BASELINE = +arg('baseline', 2312870);
 
 const POSITIONS = JSON.parse(
   fs.readFileSync(path.join(__dirname, 'positions.json'), 'utf8')
@@ -41,8 +52,10 @@ const POSITIONS = JSON.parse(
       positions: depths.length,
       totalNodes: total,
       medianDepthReached: depths[Math.floor(depths.length / 2)],
-      baseline: 1477036,
-      better: total < 1477036,
+      baseline: BASELINE,
+      deltaNodes: total - BASELINE,
+      deltaPct: +(((total - BASELINE) / BASELINE) * 100).toFixed(2),
+      better: total < BASELINE,
     })
   );
   setTimeout(() => process.exit(0), 100);

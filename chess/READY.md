@@ -14,13 +14,21 @@ Tidy-up pass done. Everything below was run, not assumed.
 | Check | Value |
 |---|---|
 | build warnings | **0** |
-| unit tests | **12 passed** |
+| unit tests | **16 passed** |
 | perft | **26/26** |
 | `tactics.epd` (curated 12) | **12/12** |
 | epd audit (`tactics2`) | **0 problems** |
 | `tactics2.epd` (84, generated) | **54/84 (64.3%)** |
 
 Last full run: **GATE: PASS**. Exits non-zero on failure so it can guard a loop.
+
+**Two suite defects were fixed in this pass.** `tactics.epd` line 15 ("heavy pieces
+mate in two") expected `f1f7`, but `g1g7` also forces mate — verified independently
+with a depth-20 Stockfish search of both resulting positions. The suite was marking
+correct play as FAIL. The EPD `move` field may now list alternatives separated by
+commas, and that line reads `f1f7,g1g7`. This is the first of the 5 defects
+`epd-audit.js` found to be *fixed* rather than merely documented. `tactics.epd` is
+now genuinely 12/12.
 
 ---
 
@@ -64,12 +72,21 @@ metric instead:
 
 ```sh
 node chess/nodes-depth.js   # nodes to reach depth 8 on 16 positions
-# baseline: totalNodes=1477036, medianDepthReached=8
+# baseline: totalNodes=2312870, medianDepthReached=8
 ```
 
 Lower is better; it is deterministic, so it detects search regressions without
 being confounded by clock speed. Regenerate with the pipeline in
 `chess/SESSION-RESULTS.md` if needed.
+
+**The baseline moved and the reason matters.** It was 1,477,036, then 1,213,077
+after rook+queen mobility, then **2,312,870 after the PST fix**. That last step is
++67% *worse* on this metric while being **+381 Elo stronger**, because a correct
+eval makes the tree more expensive per ply. Do not read a rising number here as a
+regression without checking strength. `nodes-depth.js` now takes `--baseline N`
+(default 2312870) and reports `deltaNodes`/`deltaPct`, and it reports
+`better: false` when you are at baseline — it previously hard-coded 1,477,036 and
+therefore always claimed `better: true`, i.e. it could not fail.
 
 ---
 

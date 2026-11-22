@@ -60,30 +60,46 @@ headline figures predate fixes. Read them for history, not for numbers.
 
 | | value |
 |---|---|
-| Strength vs SF@1320 | **~77–78%** (n≈210), CI ≈ [73, 83] |
+| Strength vs SF@1320 | **94.5%** (n=220), CI [91.5, 97.5] — was ~77% |
 | Corrected baseline it improved from | 64.4% (n=260) |
-| Move agreement with Stockfish | **20%** (reproducible, n=20 positions) |
-| Cost of that divergence | **14cp** median |
-| Nodes to depth 8 (efficiency metric) | **1,385,981** (was 1,213,077 before R=18) |
+| Move agreement with Stockfish | **25.0%** (n=28 positions), 16cp median |
+| Nodes to depth 8 (efficiency metric) | **2,312,870** (was 1,385,981 pre-PST-fix) |
+| Unit tests | **16** (was 14) |
+| tactics / tactics2 | **12/12** (genuinely, defect fixed) / **54/84** |
 
-**The default is now `StyleRestriction=18`**, raised from 14 on matched evidence:
+**The last big win was a BUG, not a feature: the piece-square tables were read
+upside down.** PeSTO tables are printed rank-8-first; the code indexed them as
+a1=0. Advancing a pawn COST 134cp and castling looked unsafe, so the engine never
+castled. Fixed — worth **+381 Elo** (90.0% mirrored head-to-head vs the identical
+binary; 94.5% vs SF@1320 at n=220). It was invisible to colour symmetry because
+both colours read the same wrong slot. See `FINDINGS.md` §1b and the
+`advanced_pawn_beats_home_pawn` test.
+
+Honest cost: the correct eval is **+67% more nodes per ply** and loses a ply at the
+5,000-node match budget. That is why the efficiency baseline moved to 2,312,870 —
+**measure future efficiency work against that number, not 1,385,981.**
+
+**The default is `StyleRestriction=18`**, raised from 14 on matched evidence:
 same distinctiveness, lower cost per move, no measurable strength change (n=200,
-−1.7pts, p=0.69). It does cost +14% nodes. `StyleRestriction=26` reaches **10%**
-agreement for about −6.6 points (n=212, p=0.12) -- an option, not a default.
+−1.7pts, p=0.69). `StyleRestriction=26` reaches **10%** agreement for about −6.6
+points (n=212, p=0.12) -- an option, not a default. These were measured on the OLD
+(inverted) eval and have **not** been re-validated on the fixed one.
 
 ### The most important finding
 
-**The engine is SEARCH-limited, not eval-limited.** Measured on the same 10
-openings, both colours:
+**The engine is SEARCH-limited, not eval-limited** — *on a correct eval*. Measured
+on the same 10 openings, both colours:
 
 | our nodes/move | score |
 |---|---|
 | 5,000 | 65.0% |
 | 40,000 | **90.0%** |
 
-8× the thinking is worth +25 points. **This is why six evaluation terms have
-failed** — they add per-node cost and buy nothing the eval was missing. Optimise
-nodes-per-ply; be very suspicious of new eval terms.
+8× the thinking is worth +25 points. But note the qualifier, which the PST bug
+supplies: this was measured while the eval was corrupt, and six eval terms had
+failed to help. The lesson is **not** "eval does not matter" — it is "check the
+foundation before concluding the architecture is wrong". A single indexing bug was
+worth more than every deliberate change in the project combined.
 
 ---
 
@@ -130,20 +146,27 @@ nodes-per-ply; be very suspicious of new eval terms.
 
 ## 7. Open work, in priority order
 
-1. **Node efficiency.** The only lever with a demonstrated mechanism. Baseline
-   1,213,077 nodes-to-depth-8. Two attempts this session failed and were reverted
-   (cheap qsearch ordering, counter-move) — but the metric caught them, so it works.
-2. **`Flavour` needs candidate re-scoring.** Built and correct, but a no-op:
-   after requiring exact scores the candidate set collapses to one move. To make
-   it bite, re-score candidates with full windows (`StyleSilence` does this) and
-   measure whether the distinctiveness gain justifies the depth cost.
-3. **`SigBishop`** shifts the signature (38%→44% bishops), tactics flat, match
-   −1.7 pts (p=0.74, n=145). Untested at n≥200.
-4. **Opponent modelling** — `profile.js` works (56% of SF@1320's errors are
+1. **Node efficiency, against the NEW baseline of 2,312,870.** The PST fix cost
+   +67% nodes to depth 8. Recovering part of that is now the most direct lever,
+   because the engine is a ply shallower at the 5,000-node budget than it was with
+   the (wrong) cheap eval. **Where the nodes go, measured:** ~74% of the match node
+   budget is qsearch (65–87% across 10 positions), and qsearch reaches ply 14–20.
+   Its cost is **breadth, not depth** — capping qsearch depth (6/8/10/12) changed
+   nothing, so trim what gets *searched*, not how deep it goes. Not yet attempted.
+2. **Re-validate `StyleRestriction` on the fixed eval.** All the style numbers
+   (R=14/18/26, agreement 10–20%, cost 14–28cp) were measured while the PSTs were
+   inverted. The terms fire on a now-different eval. Re-run `distinct.js` and a
+   match before trusting any of those figures, and consider whether a *higher*
+   restriction is now affordable given the strength margin.
+3. **`Flavour` needs candidate re-scoring.** Built and correct, but a no-op: after
+   requiring exact scores the candidate set collapses to one move. Re-score
+   candidates with full windows (`StyleSilence` does this) and measure whether the
+   distinctiveness gain justifies the depth cost.
+4. **`SigBishop`** shifts the signature (38%→44% bishops), tactics flat, match
+   −1.7 pts (p=0.74, n=145). Untested at n≥200, and untested on the fixed eval.
+5. **Opponent modelling** — `profile.js` works (56% of SF@1320's errors are
    quiet-threat misses). Nothing consumes the profile yet. Real value needs human
    data, which `lichess-bot.js` can now collect.
-5. **Long games** are the measured weakness (~44% at 200+ plies) and nothing has
-   moved it. Losses average 230 plies — positional grind-downs, not tactics.
 
 ---
 

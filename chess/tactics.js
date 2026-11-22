@@ -60,7 +60,18 @@ class Arbiter {
   close() { try { this.proc.stdin.write('quit\n'); } catch {} }
 }
 
-// Parse an EPD line into { fen, move, kind, label } or null for comments/blanks.
+// Parse an EPD line into { fen, moves, move, kind, label } or null for comments/blanks.
+//
+// THE MOVE FIELD MAY LIST ALTERNATIVES, separated by commas. This exists because one
+// of the original 12 lines was marking CORRECT play as FAIL: "heavy pieces mate in
+// two" expected `f1f7`, but `g1g7` also forces mate (verified independently with a
+// depth-20 Stockfish search of both resulting positions -- both return a forced
+// mate for us). A suite that accepts only one of two winning moves is measuring
+// agreement with an arbitrary annotation, not tactical ability.
+//
+// Anything listed here must be PROVEN winning by the same method as the primary
+// move; the `mate` check below still verifies the primary, and `epd-audit.js` is the
+// tool for catching positions with many winning moves.
 function parseEpdLine(raw) {
   const line = raw.trim();
   if (!line || line.startsWith('#')) return null;
@@ -68,7 +79,14 @@ function parseEpdLine(raw) {
   if (parts.length < 3) return null;
   const [fen, move, kind, ...rest] = parts;
   if (!fen || !move || !kind) return null;
-  return { fen, move: move.toLowerCase(), kind: kind.toLowerCase(), label: rest.join('; ') || move };
+  const moves = move.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  return {
+    fen,
+    moves,
+    move: moves[0],
+    kind: kind.toLowerCase(),
+    label: rest.join('; ') || moves[0],
+  };
 }
 
 // Material balance from the mover's point of view, given an 8-rank board string.
@@ -135,7 +153,7 @@ async function main() {
     await engine.init();
 
     for (const p of positions) {
-      const row = { label: p.label, expected: p.move, got: '-', verdict: 'FAIL', note: '' };
+      const row = { label: p.label, expected: p.moves.join('/'), got: '-', verdict: 'FAIL', note: '' };
       let state = null;
       try {
         state = await arb.ask(`fen ${p.fen}`);
@@ -158,7 +176,7 @@ async function main() {
       const got = (res.bestmove || '').toLowerCase();
       row.got = got || '-';
 
-      if (got === p.move) {
+      if (p.moves.includes(got)) {
         row.verdict = 'PASS';
       } else if (p.kind === 'material' && state.legal.includes(got)) {
         // A different move is fine if the engine does at least as well

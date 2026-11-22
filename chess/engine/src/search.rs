@@ -12,7 +12,9 @@ pub const INF: i32 = 30_000;
 pub const MATE: i32 = 29_000;
 pub const MATE_IN_MAX: i32 = MATE - MAX_PLY as i32;
 
-// Cap on check extensions per path. See `Searcher::extensions`.
+// Cap on check extensions per path. Threaded through `negamax` as a parameter
+// (never a field): it was a field once and was read without ever being
+// incremented, so the cap silently did nothing and checks extended for ever.
 pub const MAX_EXTENSIONS: usize = 6;
 
 // Upper bound on pseudo-legal moves for any legal position (the theoretical max
@@ -46,11 +48,6 @@ pub struct Searcher {
     history: Vec<i32>, // [from*64 + to] per side is folded via side index
     pv_table: Vec<Move>,
     pv_len: [usize; MAX_PLY + 1],
-    // How many check extensions have been taken on the current path. Without a
-    // cap, `depth += 1` on every check lets one forcing line extend forever and
-    // swallow the entire node budget (measured: 38x more nodes than Stockfish
-    // to reach equal depth on middlegame positions).
-    extensions: usize,
     // Every root move and the score it earned at the FINAL completed depth, so
     // root-level style preferences can choose among near-equal moves without
     // re-searching. Cleared at the start of each iteration.
@@ -90,7 +87,6 @@ impl Searcher {
             history: vec![0; 2 * 64 * 64],
             pv_table: vec![0; (MAX_PLY + 1) * (MAX_PLY + 1)],
             pv_len: [0; MAX_PLY + 1],
-            extensions: 0,
             root_scores: Vec::with_capacity(64),
             last_complete: Vec::with_capacity(64),
             last_complete_top: 0,
@@ -122,7 +118,6 @@ impl Searcher {
             *h /= 8;
         }
         self.pv_len = [0; MAX_PLY + 1];
-        self.extensions = 0;
         self.key_history.clear();
         // These belong to the PREVIOUS position. Leaving them set meant a search
         // that completed no iteration could pick a move from a different position,
@@ -288,6 +283,7 @@ impl Searcher {
         alpha: i32,
         beta: i32,
         ply: usize,
+        ext: usize,
     ) -> i32 {
         self.key_history.push(next.key);
         // The check extension lives in `negamax` ALONE (see the `in_check` block
@@ -296,7 +292,7 @@ impl Searcher {
         // i.e. +2 plies for every check along a path. That inflated the tree on
         // exactly the forcing lines where the budget is scarcest, and distorted
         // the relationship between reported depth and real depth.
-        let score = self.negamax(next, depth, alpha, beta, ply, true);
+        let score = self.negamax(next, depth, alpha, beta, ply, true, ext);
         self.key_history.pop();
         score
     }
@@ -304,6 +300,7 @@ impl Searcher {
     // ------------------------------------------------------------- quiescence
     fn qsearch(&mut self, pos: &Position, mut alpha: i32, beta: i32, ply: usize) -> i32 {
         self.nodes += 1;
+        QNODES.fetch_add(1, Ordering::Relaxed);
         self.check_time();
         if self.stopped {
             return 0;
@@ -344,8 +341,15 @@ impl Searcher {
         // `chess/nodes-depth.js`: nodes-to-depth-8 went 1,213,077 -> 1,253,271, i.e.
         // 3% WORSE. The SEE ordering is doing real work -- it puts winning captures
         // first, which is worth more than the generation it saves. Reverted.
+        // CAPTURES ONLY, when not in check. qsearch discards every quiet move a few
+        // lines below, so generating them first was pure waste on its hottest path.
+        // In check all evasions are searched, so the full list is still needed.
         let mut list = MoveList::default();
-        pos.gen_pseudo(&mut list);
+        if in_check {
+            pos.gen_pseudo(&mut list);
+        } else {
+            pos.gen_pseudo_captures(&mut list);
+        }
         let mut buf = [(0i32, 0 as Move); MAX_MOVES];
         let n = self.score_moves(pos, list.as_slice(), 0, ply, &mut buf);
         let ordered = &buf[..n];
@@ -368,8 +372,38 @@ impl Searcher {
             // marginally negative SEE is often the only tactical resource, and
             // pruning those measurably hurt strength. Never applied in check --
             // a losing capture can be the only legal evasion.
+            //
+            // THRESHOLD IS -30, DOWN FROM -60, ON THE METRIC.
+            //
+            // Swept with `nodes-depth.js` (deterministic to the node):
+            //     -100  -> 2,316,340  (+0.15%)
+            //      -60  -> 2,315,249  (+0.10%)   <- old value
+            //      -30  -> 2,199,279  (-4.91%)   <- now
+            // Tactics are unchanged at every value (12/12 and 54/84), so this is a
+            // pure node-efficiency change. Match at n=94 vs the -60 build: 52.7%
+            // (43-38-13), i.e. no measurable strength change either way -- the same
+            // category as the rook+queen mobility term (-18% nodes, +0.2 pts,
+            // p=0.97), which was kept as an EFFICIENCY win and not claimed as a
+            // strength win. Do not read 52.7% as evidence of improvement: n=94 has
+            // a CI of about [43, 63].
+            //
+            // NOTE ON n: with both engines deterministic at fixed nodes, each
+            // (opening, colour) cell is exactly one distinct game, so 47 openings
+            // cap this comparison at n=94 no matter how many times it is re-run
+            // (re-running reproduces the identical result). GAME_SEED only affects
+            // opt-in stochastic modes, which are off here. Reaching n>=200 for a
+            // change like this needs MORE OPENINGS, not more runs.
+            //
+            // SEE WAS COMPUTED TWICE PER CAPTURE HERE. `score_moves` already ran
+            // `see()` to order this move; calling it again in the loop body doubled
+            // the most expensive operation on the hottest path in the engine. The
+            // score encodes the same information without ambiguity: a positive
+            // ordering score means SEE >= 0, and a losing capture gets exactly
+            // `100_000 + see_val`. So recover SEE from the score instead of
+            // recomputing it. A test pins the round-trip.
             if !in_check {
-                if crate::see::see(pos, m) < -60 {
+                let see_val = if s >= 1_000_000 { 0 } else { s - 100_000 };
+                if see_val < -30 {
                     continue;
                 }
                 // delta pruning
@@ -415,6 +449,11 @@ impl Searcher {
         mut beta: i32,
         ply: usize,
         can_null: bool,
+        // Check extensions already taken on this path. Passed BY VALUE, not kept
+        // in a field: this function has many early `return`s (stopped, TT cutoff,
+        // no legal move, beta cutoff) and a field would have to be restored on
+        // every one of them or the count would leak across siblings.
+        ext: usize,
     ) -> i32 {
         self.pv_clear(ply);
         if self.stopped {
@@ -426,8 +465,17 @@ impl Searcher {
 
         // Check extension, bounded. Extending every check without limit makes
         // forcing sequences expand without bound; cap the total per path.
+        //
+        // THIS CAP WAS DEAD CODE. `self.extensions` was initialised to 0 and read
+        // here, but NEVER incremented, so `ext < MAX_EXTENSIONS` was always true
+        // and every in-check node on the path got `depth += 1`. That is exactly
+        // the unbounded-extension failure the comment above claims to prevent:
+        // checks inflate the tree on the forcing lines where the node budget is
+        // scarcest, which is precisely where this engine can least afford it (at
+        // the 5000-node match budget it reaches only depth 4 in the middlegame).
+        debug_assert!(ext <= MAX_EXTENSIONS, "check extension cap broken: {ext}");
         let in_check = pos.in_check(pos.side);
-        let extend = in_check && self.extensions < MAX_EXTENSIONS;
+        let extend = in_check && ext < MAX_EXTENSIONS;
         if extend {
             depth += 1;
         }
@@ -436,6 +484,7 @@ impl Searcher {
         }
 
         self.nodes += 1;
+        MNODES.fetch_add(1, Ordering::Relaxed);
         self.check_time();
         if self.stopped {
             return 0;
@@ -544,7 +593,7 @@ impl Searcher {
             next.ep = NO_EP;
             next.key ^= zobrist().side;
             next.halfmove += 1;
-            let score = -self.negamax(&next, depth - 1 - reduction, -beta, -beta + 1, ply + 1, false);
+            let score = -self.negamax(&next, depth - 1 - reduction, -beta, -beta + 1, ply + 1, false, ext);
             if self.stopped {
                 return 0;
             }
@@ -596,6 +645,105 @@ impl Searcher {
         let mut moves_searched = 0;
         let us = pos.side;
         let orig_alpha = alpha;
+
+        // ---------------------------------------------------------------
+        // EXPECTIMAX AT OPPONENT NODES.
+        //
+        // This is the one change that alters the OBJECTIVE rather than the eval.
+        // `negamax` assumes the opponent answers with the best move they have; at
+        // an opponent node we instead take an EXPECTATION over the replies a human
+        // is likely to FIND. Our own nodes are untouched and still maximin -- we
+        // never play hoping for our own error.
+        //
+        // Why this and not another eval term: minimax drives the engine toward the
+        // move that is optimal against perfect defence, which is by definition the
+        // move Stockfish plays. Measured 25% agreement with Stockfish, and agreement
+        // RISES with strength for exactly that reason. The only way out is to stop
+        // optimising against perfect defence.
+        //
+        // WHY IT CAN'T FIRE AT THE ROOT: at ply 0 the "opponent" is us, and a
+        // probabilistic root would just be a worse search. It is gated to odd plies
+        // (i.e. nodes where the side to move is the OPPONENT of the root player),
+        // and requires depth >= 2 so the replies are meaningfully evaluated.
+        //
+        // WHY IT NEEDS FULL WINDOWS: an expectation needs real values, but PVS
+        // gives later moves only bounds. Continuing in the normal loop would mix
+        // bounds into an average, which is meaningless (the project's most repeated
+        // bug). So this branch searches its own replies with -INF..INF and returns.
+        let model_on = persona::option_value("OpponentModel").unwrap_or(0) > 0;
+
+        // COST CONTROL IS THE WHOLE DESIGN PROBLEM HERE.
+        //
+        // A naive version of this fires at every odd ply with 6 full-width replies.
+        // Measured: median search depth collapsed 4 -> 2 and the model returned
+        // only 4-8 times per 5000 nodes, because each invocation costs up to 6x a
+        // normal node. The engine then played depth-2 chess and scored 7/84 on
+        // tactics. That is the failure mode this gating exists to prevent.
+        //
+        // So the model is applied ONLY WHERE IT PAYS: the opponent's replies to OUR
+        // move, i.e. right at the child of a root move (ply == 1), and only at
+        // shallow depth where an expectation is accurate anyway (a deep expectation
+        // from a noisy eval is not worth 6x the nodes). Deeper opponent nodes keep
+        // plain minimax. This keeps the cost bounded to roughly one extra search per
+        // root move while still changing the move choice, which is the entire point.
+        if model_on && ply == 1 && depth <= 1 && !self.stopped {
+            let width = persona::option_value("OpponentWidth").unwrap_or(4).max(2) as usize;
+            let sharp = persona::option_value("HumanSharpness").unwrap_or(4).max(1) as f64;
+            let vis_w = persona::option_value("HumanVisibility").unwrap_or(40) as f64;
+
+            // SIGN CONVENTION, stated once because getting it wrong is silent:
+            //   `ours`  = value of the resulting position for US (negamax, side to move)
+            //   `theirs`= the same position for THE OPPONENT = -ours
+            // The softmax is over THEIR preference, so it weights on `theirs`. The
+            // node's return value must be from the SIDE TO MOVE's point of view,
+            // and here the side to move is the opponent, so we return the
+            // expectation of `theirs` directly -- once, at the end. An earlier
+            // version negated both on the way in and on the way out, which inverted
+            // the eval on every odd ply and lost 94/94 games.
+            let mut replies: Vec<(i32, i32)> = Vec::with_capacity(width); // (theirs, visibility)
+            let mut any = false;
+            for &(_, m) in ordered.iter().take(width) {
+                let mut next = *pos;
+                next.make_move(m);
+                if next.in_check(us) {
+                    continue; // illegal
+                }
+                any = true;
+                self.key_history.push(next.key);
+                // Full window: an expectation needs VALUES, not PVS bounds.
+                let ours = -self.negamax(&next, depth - 1, -INF, INF, ply + 1, true, ext);
+                self.key_history.pop();
+                if self.stopped {
+                    return 0;
+                }
+                replies.push((-ours, persona::visibility_of(pos, m)));
+            }
+
+            if any && !replies.is_empty() {
+                // Softmax over (their score + visibility weight) / sharpness.
+                let mut max_x = f64::NEG_INFINITY;
+                let mut xs: Vec<f64> = Vec::with_capacity(replies.len());
+                for &(theirs, vis) in &replies {
+                    let x = (theirs as f64 + vis_w * vis as f64 / 10.0) / sharp;
+                    xs.push(x);
+                    if x > max_x {
+                        max_x = x;
+                    }
+                }
+                let mut total = 0.0;
+                let mut acc = 0.0;
+                for (i, &(theirs, _)) in replies.iter().enumerate() {
+                    let p = (xs[i] - max_x).exp();
+                    total += p;
+                    acc += p * theirs as f64;
+                }
+                if total > 0.0 {
+                    EMCALLS.fetch_add(1, Ordering::Relaxed);
+                    // Clamp so a modelled blunder cannot manufacture a mate score.
+                    return ((acc / total).round() as i32).clamp(-MATE_IN_MAX, MATE_IN_MAX);
+                }
+            }
+        }
 
         for &(_, m) in ordered {
             let mut next = *pos;
@@ -666,15 +814,15 @@ impl Searcher {
 
             let mut score;
             if moves_searched == 0 {
-                score = -self.recurse(&next, depth - 1, -beta, -alpha, ply + 1);
+                score = -self.recurse(&next, depth - 1, -beta, -alpha, ply + 1, ext + extend as usize);
             } else {
                 // PVS: reduced null-window probe, re-search if it improves
-                score = -self.recurse(&next, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1);
+                score = -self.recurse(&next, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, ext + extend as usize);
                 if score > alpha && reduction > 0 {
-                    score = -self.recurse(&next, depth - 1, -alpha - 1, -alpha, ply + 1);
+                    score = -self.recurse(&next, depth - 1, -alpha - 1, -alpha, ply + 1, ext + extend as usize);
                 }
                 if score > alpha && score < beta {
-                    score = -self.recurse(&next, depth - 1, -beta, -alpha, ply + 1);
+                    score = -self.recurse(&next, depth - 1, -beta, -alpha, ply + 1, ext + extend as usize);
                 }
             }
             if self.stopped {
@@ -834,13 +982,13 @@ impl Searcher {
 
         for depth in 1..=max_depth {
             let score = if first_iteration || prev_score.abs() > MATE_IN_MAX {
-                self.negamax(pos, depth as i32, -INF, INF, 0, true)
+                self.negamax(pos, depth as i32, -INF, INF, 0, true, 0)
             } else {
                 let mut delta = 25;
                 let mut alpha = (prev_score - delta).max(-INF);
                 let mut beta = (prev_score + delta).min(INF);
                 loop {
-                    let score = self.negamax(pos, depth as i32, alpha, beta, 0, true);
+                    let score = self.negamax(pos, depth as i32, alpha, beta, 0, true, 0);
                     if self.stopped {
                         break score;
                     }
@@ -1129,15 +1277,86 @@ impl Searcher {
             // whose score is within `HumanMaxLoss` cp of the best. Anything beyond
             // that is not a blind spot, it is a blunder, and it was the reason this
             // mode was beaten easily.
+            // THE CAP CANNOT BE APPLIED TO PVS BOUNDS. Fifth time this trap has
+            // bitten this project, so it is spelled out: `last_complete` holds the
+            // scores the root loop recorded, and under PVS only the FIRST move was
+            // searched with a full window. Every later move's number is a one-sided
+            // BOUND at or above its true value. Filtering those by "within 30cp of
+            // the best" therefore does not bound anything -- measured, with
+            // HumanMaxLoss=30 the modelled human still produced 58cp median and
+            // 131cp maximum deviations, because it was comparing bounds.
+            //
+            // So the candidates are re-searched WIDE here, exactly as Variety and
+            // StyleSilence do, and the cap is applied to real values. This is the
+            // only place the model can be trusted to lose at most `max_loss`.
             let max_loss = persona::option_value("HumanMaxLoss").unwrap_or(90);
+            {
+                // Lift the node cap so the re-scoring pass can actually finish.
+                let real_budget = self.node_budget;
+                let allow = (real_budget / 20).max(1500);
+                self.node_budget = self.nodes + allow;
+                self.stopped = false;
+                let probe_depth = (depth_done as i32 - 1).max(1);
+                let mut rescored: Vec<(Move, i32)> = Vec::with_capacity(byscore.len());
+                for &(m, _) in byscore.iter() {
+                    let mut next = *pos;
+                    next.make_move(m);
+                    if next.in_check(pos.side) {
+                        continue;
+                    }
+                    self.stopped = false;
+                    self.key_history.push(next.key);
+                    let sc = -self.negamax(&next, probe_depth, -INF, INF, 1, true, 0);
+                    self.key_history.pop();
+                    if self.stopped {
+                        break;
+                    }
+                    rescored.push((m, sc));
+                }
+                self.node_budget = real_budget;
+                self.stopped = true;
+                if !rescored.is_empty() {
+                    rescored.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                    byscore = rescored;
+                }
+            }
             let top_score = byscore.first().map(|r| r.1).unwrap_or(0);
+            // THREE INDEPENDENT BLIND SPOTS, selectable so a feature tuned against
+            // one can be validated against another (see persona::HUMAN_SPOT). If a
+            // trap-seeking build only beats the model it was tuned on, it has fitted
+            // the model rather than exploited a real weakness.
+            let spot = persona::option_value("HumanSpot").unwrap_or(1);
             let mut clean: Vec<Move> = Vec::new();
             if trigger {
                 for &(m, sc) in byscore.iter() {
                     if top_score - sc > max_loss {
                         continue; // too costly to be a plausible human miss
                     }
-                    if persona::silence_of(pos, m) == 0 {
+                    // `cannot_see` == this is a move the modelled human FAILS to
+                    // find, so it must be excluded from their candidate set.
+                    let cannot_see = match spot {
+                        2 => {
+                            // HORIZON blind spot: the human only counts material they
+                            // can take right now. A QUIET move whose value comes from
+                            // a follow-up is invisible to them; captures they see.
+                            !pos.is_capture(m) && !is_promo(m)
+                        }
+                        3 => {
+                            // LAZY blind spot: the human takes the first natural-looking
+                            // move. They fail to find long / awkward manoeuvres, i.e.
+                            // quiet moves that displace a piece a long way.
+                            let from = m_from(m);
+                            let to = m_to(m);
+                            let df = (from % 8) as i32 - (to % 8) as i32;
+                            let dr = (from / 8) as i32 - (to / 8) as i32;
+                            !pos.is_capture(m) && (df.abs() + dr.abs()) > 3
+                        }
+                        // 1 (default): QUIET-THREAT blind spot -- the documented one,
+                        // and the only one this engine previously implemented.
+                        _ => persona::silence_of(pos, m) != 0,
+                    };
+                    let avoid = cannot_see;
+                    if !avoid {
                         clean.push(m);
                     }
                 }
@@ -1149,12 +1368,41 @@ impl Searcher {
                 // the wrapper rewrites) resets and produces identical games.
                 // The position key is intrinsic, so different positions differ
                 // while a fixed opening still gives a reproducible game.
+                // PICK THE BEST CLEAN MOVE, NOT A RANDOM ONE.
+                //
+                // This used to choose uniformly at random among the moves the blind
+                // spot did not exclude. For the quiet-threat spot that set was small
+                // (the best move plus a few) so it looked like "a human missing
+                // something". For the HORIZON and LAZY spots the excluded set is
+                // almost every quiet move, so `clean` was nearly the whole move list
+                // and the opponent degenerated into a random mover -- measured at
+                // 2.3% and 11.4% against the plain engine, i.e. not a 1500 player
+                // but a broken one. A model that weak cannot validate anything: any
+                // build beats it, so "we beat the model" would be meaningless.
+                //
+                // A modelled human plays their BEST move among the ones they can
+                // find. `byscore` is already sorted best-first, so take the first
+                // clean entry. This makes all three spots strong-but-flawed, which
+                // is what the model is for.
                 let mut x = (persona::option_value("VarietySeed").unwrap_or(1) as u64)
                     ^ pos.key.rotate_left(23);
                 x ^= x << 13;
                 x ^= x >> 7;
                 x ^= x << 17;
-                best = clean[(x % clean.len() as u64) as usize];
+                // Deterministic tie-break among equally-scored clean moves, so a
+                // fixed seed still yields a reproducible game without randomising
+                // the CHOICE QUALITY.
+                let mut chosen = clean[0];
+                let mut best_sc = i32::MIN;
+                for &m in clean.iter() {
+                    let sc = byscore.iter().find(|r| r.0 == m).map(|r| r.1).unwrap_or(i32::MIN);
+                    if sc > best_sc {
+                        best_sc = sc;
+                        chosen = m;
+                    }
+                }
+                let _ = (x, chosen);
+                best = chosen;
             }
         }
 
@@ -1215,7 +1463,7 @@ impl Searcher {
                     continue;
                 }
                 self.key_history.push(next.key);
-                let sc = -self.negamax(&next, probe_depth, -INF, INF, 1, true);
+                let sc = -self.negamax(&next, probe_depth, -INF, INF, 1, true, 0);
                 self.key_history.pop();
                 scored.push((m, sc));
             }
@@ -1265,6 +1513,89 @@ impl Searcher {
         // iteration was cut off by the node budget its scores are partial and its
         // top score is 0, which previously admitted moves 54cp worse than the
         // real best. Selection must be based on a fully searched iteration.
+        // PREDATOR: the "best defense is offense" policy.
+        //
+        // Placed FIRST among the root-style blocks because it is the one that
+        // expresses the requested character directly, and because the later blocks
+        // (provocation, flavour) reorder within narrower bands and should get the
+        // last word only over moves this one has already certified as near-equal.
+        //
+        // IT RE-SCORES ITS CANDIDATES WITH FULL WINDOWS. This is not optional and
+        // it is the trap that has bitten this project FOUR times: under PVS only the
+        // first root move gets a full window, so every later move's score is a
+        // one-sided BOUND. Filtering bounds by "within N cp of the best" admits
+        // moves that are actually far worse -- measured once at 5-6/84 tactics
+        // versus 54/84. So candidates are re-searched wide, exactly as `Variety`
+        // and `StyleSilence` do, and the band is applied to REAL scores only.
+        if persona::option_value("Predator").unwrap_or(0) > 0 && !self.last_complete.is_empty() {
+            const PCAND: usize = 8;
+            let band = persona::option_value("PredatorBand").unwrap_or(30);
+            let top_seen = self.last_complete_top;
+            if top_seen.abs() <= MATE_IN_MAX {
+                // Lift the node cap for the probe pass: the main search has almost
+                // always exhausted the budget by now, so without this every probe
+                // returns 0 immediately and the whole block silently does nothing.
+                let real_budget = self.node_budget;
+                let allow = (real_budget / 10).max(3000);
+                self.node_budget = self.nodes + allow;
+                self.stopped = false;
+
+                // Start from the best-scoring candidates of the completed iteration,
+                // whatever their PVS exactness -- the probe pass is what makes them
+                // trustworthy.
+                let mut cands: Vec<(Move, i32)> =
+                    self.last_complete.iter().map(|r| (r.0, r.1)).collect();
+                cands.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                cands.dedup_by_key(|r| r.0);
+                cands.truncate(PCAND);
+
+                let score_depth = (depth_done as i32 - 1).max(1);
+                let mut scored: Vec<(Move, i32)> = Vec::with_capacity(cands.len());
+                for (m, _) in cands {
+                    let mut next = *pos;
+                    next.make_move(m);
+                    if next.in_check(pos.side) {
+                        continue; // illegal
+                    }
+                    self.stopped = false; // one probe must not abort the rest
+                    self.key_history.push(next.key);
+                    let sc = -self.negamax(&next, score_depth, -INF, INF, 1, true, 0);
+                    self.key_history.pop();
+                    if self.stopped {
+                        break;
+                    }
+                    scored.push((m, sc));
+                }
+
+                self.node_budget = real_budget;
+                self.stopped = true; // the main search really was finished
+
+                if !scored.is_empty() {
+                    let true_top = scored.iter().map(|r| r.1).max().unwrap_or(0);
+                    if true_top.abs() <= MATE_IN_MAX {
+                        // Strict improvement only, with `scored` order (score-desc) as
+                        // the tie-break, so the choice stays deterministic.
+                        let mut best_v = i32::MIN;
+                        let mut pick = 0 as Move;
+                        for &(m, sc) in &scored {
+                            // THE BAND USES THE TRUE TOP, not the PVS bound.
+                            if sc < true_top - band {
+                                continue;
+                            }
+                            let v = persona::predator_score(pos, m);
+                            if v > best_v {
+                                best_v = v;
+                                pick = m;
+                            }
+                        }
+                        if pick != 0 {
+                            best = pick;
+                        }
+                    }
+                }
+            }
+        }
+
         // ROOT-LEVEL STYLE: choose among near-equal moves instead of always
         // taking the top-scoring move.
         //
@@ -1311,7 +1642,7 @@ impl Searcher {
                 }
                 self.stopped = false; // a candidate probe must not abort the rest
                 self.key_history.push(next.key);
-                let s = -self.negamax(&next, score_depth, -INF, INF, 1, true);
+                let s = -self.negamax(&next, score_depth, -INF, INF, 1, true, 0);
                 self.key_history.pop();
                 if self.stopped {
                     break;
@@ -1379,6 +1710,9 @@ impl Searcher {
 /// reorder near-equal lines but can never make the engine throw a real
 /// advantage. It is read once per draw node, so it costs nothing.
 static CONTEMPT: AtomicI32 = AtomicI32::new(0);
+pub static EMCALLS: AtomicU64 = AtomicU64::new(0);
+pub static QNODES: AtomicU64 = AtomicU64::new(0);
+pub static MNODES: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic counter mixed into the variety RNG so successive identical
 /// positions still differ. See the root-variety block.

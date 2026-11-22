@@ -368,4 +368,225 @@ fn make_move_from_empty_square_is_inert() {
     assert_eq!(copy.key, before, "moving from an empty square must not change the key");
     let _ = copy.make_move(bogus);
 }
+
+// ---- PIECE-SQUARE TABLE ORIENTATION ---------------------------------------
+//
+// `PST_MG`/`PST_EG` are the PeSTO tables, which are printed RANK 8 FIRST: index 0
+// is a8 and index 56 is a1. `sq` in this engine is a1=0 (LERF), so the table must
+// be read through `mirror(sq)` for White and through `sq` for Black.
+//
+// Getting that backwards was the largest defect in the engine's history and it was
+// invisible to a colour-symmetry check: the buggy version used `sq` for White and
+// `mirror(sq)` for Black, so BOTH colours read the same wrong slot and
+// `eval(fen) == -eval(mirror(fen))` still held exactly. The symptom was not
+// asymmetry, it was ABSURDITY: advancing a pawn COST 134 centipawns, and the
+// engine never castled because the safe-king row was landing on rank 7.
+//
+// So these tests pin the property that actually DISCRIMINATES, per colour, rather
+// than any symmetry property. Fixing the orientation was worth +381 Elo in a 20-game
+// head-to-head against the identical binary (90%, symmetric when roles swapped),
+// and 94.3% vs Stockfish@1320 at n=168 -- do not let it regress.
+//
+// NOTE ON SHAPE: the correct PeSTO pawn table is NOT strictly monotonic (it dips at
+// ranks 3-4, which are exposed), so asserting "every rank beats the previous one"
+// would fail on a CORRECT table. What is true is that advancement dominates: a pawn
+// on the 6th or 7th must be worth far more than one on its home square. The inverted
+// table fails that by ~130cp, so it is a sharp discriminator without being brittle.
+fn eval_of(fen: &str) -> i32 {
+    crate::eval::evaluate(&Position::from_fen(fen).expect("fen"))
+}
+
+/// An advanced pawn must be worth substantially more than a home-rank pawn.
+/// This is the exact measurement that exposed the inversion: under the bug,
+/// e2 scored 387 and e7 scored 348 -- advancing LOST 39cp.
+///
+/// THE NUMBERS BELOW ARE MEASURED, not assumed, and they are identical for both
+/// colours (the eval is symmetric by construction):
+///
+///     home  300   ->292  ->295  ->315  ->398  ->529
+///     rank   2      3     4     5     6     7   (white)
+///     rank   7      6     5     4     3     2   (black)
+///
+/// Note the table is nearly FLAT from home to the 5th (+15) and even dips 8cp at
+/// rank 3, so the far ranks are the only real discriminator: rank 6 is +98 and
+/// rank 7 is +229. Under the INVERSION those two read -5 and -37. So the bars
+/// below sit on ranks 6 and 7 and are chosen to separate those two worlds with a
+/// wide margin, not to pin the table's exact shape.
+#[test]
+fn advanced_pawn_beats_home_pawn() {
+    // Kings parked in opposite corners so that only the pawn's rank varies.
+    let white_home = eval_of("7k/8/8/8/8/8/4P3/K7 w - - 0 1");
+    let white_cases = [
+        (6, "7k/8/4P3/8/8/8/8/K7 w - - 0 1", 60),
+        (7, "7k/4P3/8/8/8/8/8/K7 w - - 0 1", 150),
+    ];
+    for (rank, fen, bar) in white_cases {
+        let v = eval_of(fen);
+        assert!(
+            v > white_home + bar,
+            "white pawn on rank {rank} scored {v} vs {white_home} at home (want >+{bar}): \
+             advancing must gain, so the piece-square tables are being read upside down"
+        );
+    }
+
+    // Black's home rank is 7 and it advances DOWN the board. Same profile, mirrored.
+    let black_home = eval_of("k7/4p3/8/8/8/8/8/7K b - - 0 1");
+    let black_cases = [
+        (3, "k7/8/8/8/8/4p3/8/7K b - - 0 1", 60),
+        (2, "k7/8/8/8/8/8/4p3/7K b - - 0 1", 150),
+    ];
+    for (rank, fen, bar) in black_cases {
+        let v = eval_of(fen);
+        assert!(
+            v > black_home + bar,
+            "black pawn on rank {rank} scored {v} vs {black_home} at home (want >+{bar}): \
+             advancing must gain, so the piece-square tables are being read upside down"
+        );
+    }
+
+    // And the two colours must produce the SAME profile for mirrored pawns.
+    for (w, b) in [
+        ("7k/8/8/8/8/8/4P3/K7 w - - 0 1", "k7/4p3/8/8/8/8/8/7K b - - 0 1"),
+        ("7k/8/4P3/8/8/8/8/K7 w - - 0 1", "k7/8/8/8/8/4p3/8/7K b - - 0 1"),
+        ("7k/4P3/8/8/8/8/8/K7 w - - 0 1", "k7/8/8/8/8/8/4p3/7K b - - 0 1"),
+    ] {
+        assert_eq!(
+            eval_of(w), eval_of(b),
+            "mirrored pawns must score identically: {w} vs {b}"
+        );
+    }
+}
+
+/// The two colours must be valued IDENTICALLY for identical (mirrored) structures.
+/// This alone does NOT catch an inverted table -- the original bug passed it -- but
+/// it does catch a one-sided mirror mistake, which is the other way this breaks.
+#[test]
+fn eval_is_colour_symmetric() {
+    let pairs = [
+        ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1"),
+        // White knight on b5 vs black knight on b4 (mirrored square).
+        ("4k3/8/8/1N6/8/8/8/4K3 w - - 0 1",
+         "4k3/8/8/8/1n6/8/8/4K3 b - - 0 1"),
+    ];
+    for (w, b) in pairs {
+        assert_eq!(
+            eval_of(w), eval_of(b),
+            "mirrored positions must score the same for the side to move: {w} vs {b}"
+        );
+    }
+}
+
+// ---- capture-only move generation -------------------------------------------
+//
+// qsearch now uses `gen_pseudo_captures` instead of generating all pseudo-legal
+// moves and discarding the quiet ones. That is a hot-path optimisation with a
+// correctness obligation: the capture set must be EXACTLY the tactical subset of
+// the full set, or qsearch silently stops seeing tactics. The tree is unchanged by
+// construction only if that holds, so pin it directly.
+#[test]
+fn capture_generator_matches_filtered_full_generator() {
+    let fens = [
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        // en passant available, so K_EP must be generated
+        "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1",
+        // promotion available both quiet and by capture
+        "4k3/1P6/8/8/8/8/8/4K3 w - - 0 1",
+        "1n2k3/2P5/8/8/8/8/8/4K3 w - - 0 1",
+    ];
+    for fen in fens {
+        let pos = Position::from_fen(fen).expect("fen");
+        let mut full = MoveList::default();
+        pos.gen_pseudo(&mut full);
+        let mut expected: Vec<crate::board::Move> = full
+            .as_slice()
+            .iter()
+            .copied()
+            .filter(|&m| pos.is_capture(m) || crate::board::is_promo(m))
+            .collect();
+        let mut caps = MoveList::default();
+        pos.gen_pseudo_captures(&mut caps);
+        let mut got: Vec<crate::board::Move> = caps.as_slice().to_vec();
+        expected.sort_unstable();
+        got.sort_unstable();
+        assert_eq!(
+            got, expected,
+            "gen_pseudo_captures disagrees with the tactical subset of gen_pseudo in {fen}"
+        );
+    }
+}
+
+// ---- ordering score encodes SEE ---------------------------------------------
+//
+// qsearch no longer recomputes SEE to decide whether a capture loses material; it
+// recovers SEE from the ordering score that `score_moves` already produced, because
+// `see()` is the most expensive call on the hottest path in the engine and it was
+// being run TWICE per capture.
+//
+// The inference is: s >= 1_000_000  =>  SEE >= 0 ;  otherwise  s == 100_000 + SEE.
+// If the ordering weights in `score_moves` ever change, this test fails loudly
+// instead of qsearch silently pruning the wrong moves.
+#[test]
+fn ordering_score_encodes_see_for_captures() {
+    use crate::see::see;
+    let fens = [
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1",
+        "4k3/8/2p5/3p4/8/8/8/3QK3 w - - 0 1",
+        "1r4k1/4bppp/8/8/8/8/5PPP/1R4K1 w - - 0 1",
+    ];
+    for fen in fens {
+        let pos = Position::from_fen(fen).expect("fen");
+        let mut list = MoveList::default();
+        pos.gen_pseudo(&mut list);
+        for &m in list.as_slice() {
+            if !pos.is_capture(m) && !crate::board::is_promo(m) {
+                continue;
+            }
+            let s = ordering_score_for(&pos, m);
+            let derived = if s >= 1_000_000 { 0 } else { s - 100_000 };
+            let actual = see(&pos, m);
+            if actual >= 0 {
+                assert_eq!(derived, 0, "winning/equal capture {m:?} in {fen} should derive 0");
+            } else {
+                assert_eq!(
+                    derived, actual,
+                    "losing capture {m:?} in {fen}: derived {derived} != see {actual}"
+                );
+            }
+        }
+    }
+}
+
+/// Reconstruct the exact ordering score `score_moves` would assign to a capture.
+/// Mirrors the capture branch of `Searcher::score_moves`; kept in the test so that
+/// changing the weights there fails here rather than in qsearch.
+fn ordering_score_for(pos: &Position, m: crate::board::Move) -> i32 {
+    use crate::board::{m_from, m_kind, m_to, is_promo, K_EP, NO_PIECE, PAWN};
+    use crate::eval::MG_VAL;
+    use crate::see::see;
+    let victim = if m_kind(m) == K_EP {
+        PAWN
+    } else {
+        pos.piece_on_any(m_to(m)).1
+    };
+    let attacker = pos.piece_on_any(m_from(m)).1;
+    let v = if victim == NO_PIECE { 0 } else { MG_VAL[victim.min(5)] };
+    let a = MG_VAL[attacker.min(5)];
+    let see_val = see(pos, m);
+    let mut s = if see_val >= 0 {
+        1_000_000 + v * 16 - a + see_val
+    } else {
+        100_000 + see_val
+    };
+    if is_promo(m) {
+        s += 500_000;
+    }
+    s
+}
 }

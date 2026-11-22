@@ -71,6 +71,22 @@ fn main() {
         println!("total {total}");
         return;
     }
+    if args.len() > 2 && args[1] == "eminfo" {
+        use std::sync::atomic::Ordering;
+        let pos = board::Position::from_fen(&args[2]).expect("fen");
+        let nodes: u64 = args.get(3).and_then(|d| d.parse().ok()).unwrap_or(5000);
+        persona::set_option("OpponentModel", 1);
+        let mut s = search::Searcher::new(32);
+        s.silent = true;
+        let (_mv, sc, d) = s.search(&pos, search::Limits { nodes, ..Default::default() });
+        println!("nodes={} model_returns={} depth={} score={}", s.nodes, search::EMCALLS.load(Ordering::Relaxed), d, sc);
+        return;
+    }
+    if args.len() > 2 && args[1] == "eval" {
+        let pos = board::Position::from_fen(&args[2]).expect("fen");
+        println!("{}", eval::evaluate(&pos));
+        return;
+    }
     if args.len() > 1 && args[1] == "bench" {
         bench();
         return;

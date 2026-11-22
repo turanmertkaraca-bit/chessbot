@@ -32,8 +32,11 @@ else
 fi
 
 # 2. unit tests
+#    17 as of the PST-orientation + capture-generator regression tests (advanced_pawn_beats_home_pawn,
+#    eval_is_colour_symmetric). Keep this number exact: a test that silently stops
+#    being collected is worse than no test.
 T=$( (cd chess/engine && cargo test --release 2>&1) | grep -o '[0-9]* passed' | head -1 | cut -d' ' -f1)
-if [ "$T" = "14" ]; then note "unit tests" "14 OK"; else note "unit tests" "${T:-?} FAIL"; FAIL=1; fi
+if [ "$T" = "18" ]; then note "unit tests" "18 OK"; else note "unit tests" "${T:-?} FAIL (expected 18)"; FAIL=1; fi
 
 # 3. perft
 P=$("$ENGINE" perft 2>&1 | grep -c OK)

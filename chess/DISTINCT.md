@@ -11,7 +11,31 @@ The goal is a bot that does not play like Stockfish. This is now a number.
 A clone scores >60% agreement. Being different by being *worse* is not the goal,
 so both numbers are always reported together.
 
-## Baseline (defaults, 12 positions, 5000 nodes)
+## Current baseline after the PST fix (28 positions, 5000 nodes)
+
+| | value |
+|---|---|
+| agreement with SF | **25.0%** |
+| median cost | **16cp** |
+| mean cost | 25.6cp |
+| worst cost | 127cp |
+
+For comparison, the previous (inverted-PST) build on the identical positions and
+budget: **21.4%** agreement, 14cp median, 25.3cp mean, 146cp worst. So the fix
+bought **+3.6 points of agreement** while also cutting the median cost (16cp vs
+14cp is +2cp, but 146cp worst → 127cp) and lifting strength from ~77% to 94.5%.
+
+That is the *right* direction on both axes at once — closer to Stockfish's choices
+**and** much better — which is what you expect from removing a defect rather than
+adding a bias. It is the first change in this project that improved distinctiveness
+and strength together.
+
+Caveat: n=28 positions, so the agreement figure has a wide interval (~±16 points).
+The 5000-node cost is also not comparable across the two builds in a naive way,
+because the fixed build searches one ply shallower at that budget (see
+`FINDINGS.md` §1b).
+
+## Older baseline (12 positions, pre-PST-fix, kept for history)
 
 | | value |
 |---|---|

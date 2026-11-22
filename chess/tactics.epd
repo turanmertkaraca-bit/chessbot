@@ -12,7 +12,7 @@ r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 4 4 ; f3f7 ; mate
 
 # --- mate in 2 (3) -----------------------------------------------------------
 8/k7/8/2p5/8/8/2R3QK/8 w - - 0 1 ; c2b2 ; mate ; rook lift mate in two
-k7/p7/8/8/3K4/8/8/5RQ1 w - - 0 1 ; f1f7 ; mate ; heavy pieces mate in two [also g1g7 - verified both force mate]
+k7/p7/8/8/3K4/8/8/5RQ1 w - - 0 1 ; f1f7,g1g7 ; mate ; heavy pieces mate in two [both force mate, each verified with a depth-20 SF search]
 k7/2p5/2pQ4/8/8/7K/8/6R1 w - - 0 1 ; d6c7 ; mate ; queen grab mate in two
 
 # --- one-move material win (5) -----------------------------------------------
